@@ -93,8 +93,9 @@ class SignalingClient:
             session_persistence: Optional storage for open sessions. When
                        provided, every session learned by this client is saved,
                        and on each connect the persisted sessions this process
-                       does not hold are terminated, so an unclean stop cannot
-                       leak a peer slot on the bridge.
+                       does not hold are terminated, so the peer slot left
+                       behind by an unclean stop is freed as soon as the client
+                       reconnects.
             orphan_session_max_age: How old, in seconds, a persisted session may
                        be for that cleanup to still terminate it.
 

@@ -4,14 +4,16 @@ The bridge allocates a peer slot per WebRTC session and releases it only
 when the client terminates the session, or when its own expiry reaps it.
 Session state lives in memory (``SignalingClient._sessions``) and is cleared
 on disconnect, so a process that stops without terminating — a Home Assistant
-restart, a reload, a dropped signaling socket — can no longer free the slot
-its previous self had opened, and later offers are refused with
-``{"code": 1, "message": "Max number of peers reached"}``.
+crash, a kill, a reload, a dropped signaling socket — loses the ids it would
+need to end a session the server still holds open.
 
 A caller that can store the open sessions across restarts plugs in a
 :class:`SessionPersistence`: the client persists every session it learns,
-and on each connect terminates the persisted ones it no longer holds, so no
-peer slot is left behind by an unclean stop.
+and on each connect terminates the persisted ones it no longer holds, so the
+peer slot left behind by an unclean stop is freed as soon as the process is
+back, instead of waiting for the bridge's own expiry. A terminate that
+arrives after the bridge has already expired the session is absorbed as a
+harmless ``"Nil session"`` ack.
 """
 
 from __future__ import annotations

@@ -369,16 +369,17 @@ Ends the session. Can be sent by either side.
 }
 ```
 
-**Terminate for a session the bridge no longer holds** is harmless: it is acked with
-error 21 and no side effects, and the bridge keeps answering normally. The ack of a
-terminate, like an answer's, arrives under the correlation id of the offer that opened
-the session, not under the terminate's own.
+**Terminate for a session the bridge no longer holds** is harmless: it is acked
+with error 21 and no side effects, and the bridge keeps answering normally. The
+correlation echo in that ack is the terminate's own, not the session's opening
+offer's — measured live twice on an EasyKit/BDIY (Nov 11), whereas an *answer's*
+ack arrives under the correlation id of the offer that opened the session.
 
 ```json
 {
     "type": "ack",
     "time_server": 1793732413,
-    "correlation_id": "6471303850720",
+    "correlation_id": "<correlation id of the terminate just sent>",
     "status": "error",
     "error": {
         "code": 21,
@@ -456,10 +457,13 @@ and each `connect()` loads the stored sessions and terminates every addressable 
 is not live on this client and younger than `orphan_session_max_age` (default 300 s —
 wider than the app's 30 s on purpose, because a terminate for an already-expired session
 is a harmless `Nil session` ack and real restarts take longer than the app's window).
-The terminate is fire-and-forget: its ack cannot be matched — it arrives under
-the opening offer's correlation id — and no later message depends on it. Storage
-failures anywhere on the hook are logged and swallowed; they must never cost the
-caller its connection. Without a hook the client behaves exactly as before.
+The terminate is fire-and-forget: no decision downstream of it depends on its
+ack — and the ack's correlation echo depends on server-side state (the
+terminate's own id on an already-expired session, presumably the opening
+offer's on a live one), so a pending-ack match would be a solution without a
+problem. Storage failures anywhere on the hook are logged and swallowed; they
+must never cost the caller its connection. Without a hook the client behaves
+exactly as before.
 
 ## Device Timeout
 

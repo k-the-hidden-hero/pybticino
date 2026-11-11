@@ -948,9 +948,10 @@ class SignalingClient:
           for exactly the stored ids, and the record is cleared.
 
         The terminate is fire-and-forget: no decision downstream of it
-        depends on its ack, which in any case cannot be matched — the ack of
-        a terminate, like an answer's, arrives under the correlation id of
-        the offer that opened the session, not under the terminate's own.
+        depends on its ack. The ack's correlation echo varies with the
+        server-side state of the session — the terminate's own id when
+        the server has already dropped it, the opening offer's on a live
+        one — so waiting for it would be a solution without a problem.
         A terminate for a session the bridge no longer holds is,
         harmlessly, acked with ``{"code": 21, "message": "Nil session"}``.
         The record is cleared even when the terminate cannot be sent: a

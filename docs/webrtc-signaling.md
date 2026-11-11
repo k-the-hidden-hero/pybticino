@@ -369,6 +369,24 @@ Ends the session. Can be sent by either side.
 }
 ```
 
+**Terminate for a session the bridge no longer holds** is harmless: it is acked with
+error 21 and no side effects, and the bridge keeps answering normally. The ack of a
+terminate, like an answer's, arrives under the correlation id of the offer that opened
+the session, not under the terminate's own.
+
+```json
+{
+    "type": "ack",
+    "time_server": 1793732413,
+    "correlation_id": "6471303850720",
+    "status": "error",
+    "error": {
+        "code": 21,
+        "message": "Nil session"
+    }
+}
+```
+
 ### Rescind
 
 Received when the call is answered by another device (e.g., the physical handset or another app instance).
@@ -422,6 +440,26 @@ Received when the call is answered by another device (e.g., the physical handset
 6. send_terminate() or receive terminate
 7. TERMINATED
 ```
+
+## Session Persistence
+
+The bridge keeps a peer slot allocated per session until the client terminates it or its
+own expiry reaps it. A client that stops without terminating — a crashed process, a
+reload, a dropped socket — leaves the slot behind, and later offers are refused with
+`Max number of peers reached`. The official app persists the ids of its last session and,
+on the next signaling connect, terminates it if it is younger than 30 s.
+
+`SignalingClient` accepts an optional `session_persistence` hook (see
+`pybticino.persistence`): when one is provided, every session learned from an offer ack
+or a push event is saved with a timestamp, a clean `send_terminate` clears its record,
+and each `connect()` loads the stored sessions and terminates every addressable one that
+is not live on this client and younger than `orphan_session_max_age` (default 300 s —
+wider than the app's 30 s on purpose, because a terminate for an already-expired session
+is a harmless `Nil session` ack and real restarts take longer than the app's window).
+The terminate is fire-and-forget: its ack cannot be matched — it arrives under
+the opening offer's correlation id — and no later message depends on it. Storage
+failures anywhere on the hook are logged and swallowed; they must never cost the
+caller its connection. Without a hook the client behaves exactly as before.
 
 ## Device Timeout
 

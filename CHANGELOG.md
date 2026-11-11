@@ -9,3 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Initial project setup based on pyatmo structure.
+- Optional session persistence hook (`pybticino.persistence`): with a
+  `session_persistence` provided, `SignalingClient` saves every session it
+  learns, clears a record on a clean terminate, and on each connect
+  terminates persisted sessions it no longer holds (younger than
+  `orphan_session_max_age`, default 300 s), so an unclean stop cannot leak
+  a bridge peer slot ("Max number of peers reached"). Without the hook,
+  behavior is unchanged.

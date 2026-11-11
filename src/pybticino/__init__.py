@@ -7,6 +7,7 @@ from .auth import AuthHandler
 # Import exceptions for easier handling
 from .exceptions import ApiError, AuthError, PyBticinoException
 from .models import Event, Home, Module  # Expose models
+from .persistence import PersistedSession, SessionPersistence
 from .signaling import SignalingClient
 from .websocket import WebsocketClient
 
@@ -22,7 +23,9 @@ __all__ = [
     "Event",
     "Home",
     "Module",
+    "PersistedSession",
     "PyBticinoException",
+    "SessionPersistence",
     "SignalingClient",
     "WebsocketClient",
     "__version__",

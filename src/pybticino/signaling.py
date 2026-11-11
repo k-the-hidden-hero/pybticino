@@ -33,12 +33,20 @@ from websockets.protocol import State
 from .auth import AuthHandler
 from .const import RTC_WS_URL
 from .exceptions import PyBticinoException
+from .persistence import PersistedSession, SessionPersistence
 
 _LOGGER = logging.getLogger(__name__)
 
 # How long to wait for the ack of an answer. The official app registers a 10 s
 # pending ack for every outgoing signaling message, whatever its type.
 ANSWER_ACK_TIMEOUT = 10
+# How old a persisted session may be for the reconnect cleanup to still
+# terminate it. Deliberately wider than the official app's 30 s window: a
+# terminate for a session the bridge no longer holds is harmless — it is
+# acked with {"code": 21, "message": "Nil session"} and nothing else —
+# while a Home Assistant restart routinely takes longer than 30 s, and is
+# the unclean stop that needs the cleanup the most.
+ORPHAN_SESSION_MAX_AGE = 300.0
 
 # Type aliases for callbacks
 OnAnswerCallback = Callable[[str, str], Awaitable[None]]  # (session_id, sdp)
@@ -69,6 +77,8 @@ class SignalingClient:
         on_answer: OnAnswerCallback | None = None,
         on_candidate: OnCandidateCallback | None = None,
         on_event: OnEventCallback | None = None,
+        session_persistence: SessionPersistence | None = None,
+        orphan_session_max_age: float = ORPHAN_SESSION_MAX_AGE,
     ) -> None:
         """Initialize the signaling client.
 
@@ -80,16 +90,29 @@ class SignalingClient:
                           Called with (session_id, ice_candidate_dict).
             on_event: Async callback for other signaling events (rescind, terminate).
                       Called with (session_id, event_type, full_data).
+            session_persistence: Optional storage for open sessions. When
+                       provided, every session learned by this client is saved,
+                       and on each connect the persisted sessions this process
+                       does not hold are terminated, so an unclean stop cannot
+                       leak a peer slot on the bridge.
+            orphan_session_max_age: How old, in seconds, a persisted session may
+                       be for that cleanup to still terminate it.
 
         """
         self._auth_handler = auth_handler
         self._on_answer = on_answer
         self._on_candidate = on_candidate
         self._on_event = on_event
+        self._session_persistence = session_persistence
+        self._orphan_session_max_age = orphan_session_max_age
         self._websocket: websockets.ClientConnection | None = None
         self._listener_task: asyncio.Task | None = None
         self._connection_lock = asyncio.Lock()
         self._is_connected = False
+
+        # Saves scheduled from synchronous call sites, kept referenced until
+        # done so the event loop cannot garbage-collect them mid-flight.
+        self._persistence_tasks: set[asyncio.Task] = set()
 
         # Correlation ids for outgoing offers: numeric strings, like the app's,
         # unique per client. Acks are matched on them, so they must not repeat.
@@ -158,6 +181,11 @@ class SignalingClient:
                 self._listener_task = asyncio.create_task(self._listen())
                 self._is_connected = True
                 _LOGGER.info("Signaling client connected and subscribed")
+
+                # Terminate sessions a previous incarnation of this client
+                # left open on the bridge. Runs last and never raises: a
+                # cleanup problem must not cost the caller its connection.
+                await self._cleanup_orphaned_sessions()
 
             except Exception as e:
                 _LOGGER.exception("Failed to connect signaling WS")
@@ -367,6 +395,13 @@ class SignalingClient:
         device_id = self._pending_offer_devices.pop(corr_id, None)
         if session_id:
             self._sessions[session_id] = _Session(tag_id=tag_id, correlation_id=corr_id, device_id=device_id)
+            # Before completing the offer, not after: send_offer then returns a
+            # session id whose record is already in storage, which is what an
+            # unclean stop between the two would otherwise lose.
+            if self._session_persistence is not None:
+                await self._persistence_save(
+                    PersistedSession(session_id=session_id, tag_id=tag_id, device_id=device_id, timestamp=time.time())
+                )
         if not fut.done():
             fut.set_result(message)
 
@@ -819,6 +854,10 @@ class SignalingClient:
         _LOGGER.info("Terminate sent for session %s", sid)
         self._sessions.pop(sid, None)
         self._unmuted_sessions.discard(sid)
+        # The bridge has just been told to close this one: the record must not
+        # survive to be terminated again on a later connect.
+        if self._session_persistence is not None:
+            await self._persistence_clear(sid)
         if sid == self._session_id:
             self._session_id = None
             self._tag_id = None
@@ -848,8 +887,120 @@ class SignalingClient:
         self._tag_id = tag_id
         self._correlation_id = correlation_id
         self._device_id = device_id
+        # This method is synchronous, so the save runs as its own task; the
+        # hook call itself is best effort, never blocking the caller.
+        if self._session_persistence is not None:
+            self._schedule_persistence_save(session_id, tag_id, device_id)
         _LOGGER.debug(
             "Session set from push: session_id=%s, device_id=%s",
             session_id,
             device_id,
         )
+
+    async def _persistence_save(self, record: PersistedSession) -> None:
+        """Persist a session record; storage failures must not break signaling."""
+        if self._session_persistence is None:
+            return
+        try:
+            await self._session_persistence.save_session(record)
+        except Exception:
+            _LOGGER.warning("Could not persist session %s", record.session_id, exc_info=True)
+
+    async def _persistence_clear(self, session_id: str) -> None:
+        """Clear a session record; storage failures must not break signaling."""
+        if self._session_persistence is None:
+            return
+        try:
+            await self._session_persistence.clear_session(session_id)
+        except Exception:
+            _LOGGER.warning("Could not clear the persisted record for session %s", session_id, exc_info=True)
+
+    def _schedule_persistence_save(self, session_id: str, tag_id: str | None, device_id: str | None) -> None:
+        """Schedule a save from where an await is not available.
+
+        The record is built before touching the loop so a scheduling failure
+        cannot leave a half-written one with the caller.
+        """
+        record = PersistedSession(session_id=session_id, tag_id=tag_id, device_id=device_id, timestamp=time.time())
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            _LOGGER.debug("No running loop; session %s was not persisted", session_id)
+            return
+        task = loop.create_task(self._persistence_save(record))
+        self._persistence_tasks.add(task)
+        task.add_done_callback(self._persistence_tasks.discard)
+
+    async def _cleanup_orphaned_sessions(self) -> None:
+        """Terminate persisted sessions this process cannot close itself.
+
+        Read like the official app's own reconnect cleanup, with a wider
+        age window. Each stored record, oldest first:
+
+        - a session this client already holds is live, not orphaned: only
+          the record is cleared, nothing is sent;
+        - a record older than ``orphan_session_max_age`` is dropped without
+          a terminate, as the bridge's own expiry has claimed the session
+          by then;
+        - a record without tag and device ids cannot be addressed and is
+          dropped;
+        - anything else is an orphan within the window: a terminate is sent
+          for exactly the stored ids, and the record is cleared.
+
+        The terminate is fire-and-forget: no decision downstream of it
+        depends on its ack, which in any case cannot be matched — the ack of
+        a terminate, like an answer's, arrives under the correlation id of
+        the offer that opened the session, not under the terminate's own.
+        A terminate for a session the bridge no longer holds is,
+        harmlessly, acked with ``{"code": 21, "message": "Nil session"}``.
+        The record is cleared even when the terminate cannot be sent: a
+        later cleanup would re-send it inside the same window, and the
+        duplicate would hit the same harmless ack.
+
+        Runs inside connect() and never raises.
+        """
+        if self._session_persistence is None:
+            return
+
+        try:
+            records = await self._session_persistence.load_sessions()
+        except Exception:
+            _LOGGER.warning("Could not load persisted sessions; orphan cleanup skipped", exc_info=True)
+            return
+
+        now = time.time()
+        for record in sorted(records, key=lambda r: r.timestamp):
+            if record.session_id in self._sessions:
+                _LOGGER.debug("Persisted session %s is live here; dropping the record only", record.session_id)
+            elif now - record.timestamp >= self._orphan_session_max_age:
+                _LOGGER.debug("Persisted session %s is stale; dropping the record", record.session_id)
+            elif record.tag_id is None or record.device_id is None:
+                _LOGGER.debug(
+                    "Persisted session %s has no tag/device to address; dropping the record", record.session_id
+                )
+            else:
+                try:
+                    await self._send_terminate_unsafely(record.session_id, record.tag_id, record.device_id)
+                    _LOGGER.info("Terminated orphaned session %s on reconnect", record.session_id)
+                except Exception:
+                    _LOGGER.warning("Could not terminate orphaned session %s", record.session_id, exc_info=True)
+            await self._persistence_clear(record.session_id)
+
+    async def _send_terminate_unsafely(self, session_id: str, tag_id: str, device_id: str) -> None:
+        """Terminate a session without holding it in this process's memory.
+
+        send_terminate can only address sessions in ``_sessions``; an
+        orphaned one is by definition a session this process has never
+        seen, so the message is built from the persisted ids. The
+        correlation id is fresh, as the app's own orphan terminate: the
+        bridge does not need the original one to accept it.
+        """
+        message = {
+            "action": "rtc",
+            "data": {"type": "terminate"},
+            "session_id": session_id,
+            "tag_id": tag_id,
+            "device_id": device_id,
+            "correlation_id": str(next(self._correlation_ids)),
+        }
+        await self._send(message)

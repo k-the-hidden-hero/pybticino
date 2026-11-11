@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from pybticino.exceptions import PyBticinoException
+from pybticino.persistence import PersistedSession
 from pybticino.signaling import SignalingClient
 
 from .conftest import MOCK_ACCESS_TOKEN, MOCK_BRIDGE_ID
@@ -990,3 +992,254 @@ class TestResubscribeAck:
         await signaling_client._handle_message({"type": "ack", "status": "ok", "correlation_id": 0})
         await task
         assert "live-view" in signaling_client._sessions
+
+
+class RecordingPersistence:
+    """In-memory SessionPersistence that records every call and can fail on demand."""
+
+    def __init__(self, records=None, fail_save=False, fail_load=False):
+        self.records = {r.session_id: r for r in (records or [])}
+        self.saved = []
+        self.cleared = []
+        self.fail_save = fail_save
+        self.fail_load = fail_load
+
+    async def save_session(self, record):
+        self.saved.append(record)
+        if self.fail_save:
+            raise RuntimeError("storage broken")
+
+    async def clear_session(self, session_id):
+        self.cleared.append(session_id)
+        self.records.pop(session_id, None)
+
+    async def load_sessions(self):
+        if self.fail_load:
+            raise RuntimeError("storage unreadable")
+
+        return list(self.records.values())
+
+
+class TestSessionPersistence:
+    """An optional hook keeps open sessions visible across restarts (intercom#72)."""
+
+    async def test_a_session_learned_from_an_ack_is_persisted_before_the_offer_returns(self, mock_auth_handler):
+        """The record is written before send_offer can return the session id."""
+        persistence = RecordingPersistence()
+        client = SignalingClient(auth_handler=mock_auth_handler, session_persistence=persistence)
+        _capture_sends(client)
+        task = await _start_offer(client)
+
+        await client._handle_message({"type": "ack", "status": "ok", "session_id": "sess-1", "tag_id": "tag-1"})
+        assert await task == "sess-1"
+
+        assert len(persistence.saved) == 1
+        record = persistence.saved[0]
+        assert record.session_id == "sess-1"
+        assert record.tag_id == "tag-1"
+        assert record.device_id == MOCK_BRIDGE_ID
+        assert abs(record.timestamp - time.time()) < 5
+
+    async def test_two_sessions_persist_as_two_distinct_records(self, mock_auth_handler):
+        """The record is the set of open sessions, not just the latest one."""
+        persistence = RecordingPersistence()
+        client = SignalingClient(auth_handler=mock_auth_handler, session_persistence=persistence)
+        _capture_sends(client)
+        first = await _start_offer(client, module_id="unit-1")
+        await client._handle_message({"type": "ack", "status": "ok", "session_id": "sess-1", "tag_id": "tag-1"})
+        await first
+        second = await _start_offer(client, module_id="unit-2")
+        await client._handle_message({"type": "ack", "status": "ok", "session_id": "sess-2", "tag_id": "tag-2"})
+        await second
+
+        assert [r.session_id for r in persistence.saved] == ["sess-1", "sess-2"]
+
+    async def test_a_session_set_from_a_push_is_persisted_without_blocking_the_caller(self, mock_auth_handler):
+        """set_session_from_push stays synchronous: the save runs as its own task."""
+        persistence = RecordingPersistence()
+        client = SignalingClient(auth_handler=mock_auth_handler, session_persistence=persistence)
+
+        client.set_session_from_push(
+            session_id="push-sess", tag_id="push-tag", correlation_id="push-corr", device_id=MOCK_BRIDGE_ID
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        assert len(persistence.saved) == 1
+        record = persistence.saved[0]
+        assert record.session_id == "push-sess"
+        assert record.tag_id == "push-tag"
+        assert record.device_id == MOCK_BRIDGE_ID
+
+    async def test_send_terminate_clears_only_its_own_record(self, mock_auth_handler):
+        """A clean terminate closes one session on the bridge and one record in storage."""
+        persistence = RecordingPersistence(
+            [
+                PersistedSession(session_id="push-sess", tag_id="push-tag", device_id=MOCK_BRIDGE_ID, timestamp=0.0),
+                PersistedSession(session_id="other-sess", tag_id="other-tag", device_id=MOCK_BRIDGE_ID, timestamp=0.0),
+            ]
+        )
+        client = SignalingClient(auth_handler=mock_auth_handler, session_persistence=persistence)
+        client.set_session_from_push(
+            session_id="push-sess", tag_id="push-tag", correlation_id="push-corr", device_id=MOCK_BRIDGE_ID
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+        _capture_sends(client)
+
+        await client.send_terminate("push-sess")
+
+        assert persistence.cleared == ["push-sess"]
+        assert "other-sess" in persistence.records
+
+    async def test_a_failing_save_does_not_break_the_ack_flow(self, mock_auth_handler):
+        """Storage failures are logged, not raised into the signaling path."""
+        persistence = RecordingPersistence(fail_save=True)
+        client = SignalingClient(auth_handler=mock_auth_handler, session_persistence=persistence)
+        _capture_sends(client)
+        task = await _start_offer(client)
+
+        await client._handle_message({"type": "ack", "status": "ok", "session_id": "sess-1", "tag_id": "tag-1"})
+
+        assert await task == "sess-1"
+
+
+class TestOrphanCleanup:
+    """Each connect terminates the sessions a previous incarnation left open."""
+
+    @staticmethod
+    def _client_with_records(mock_auth_handler, records, fail_load=False):
+        persistence = RecordingPersistence(list(records), fail_load=fail_load)
+        client = SignalingClient(auth_handler=mock_auth_handler, session_persistence=persistence)
+        sent = _capture_sends(client)
+        return client, persistence, sent
+
+    async def test_a_fresh_orphan_is_terminated_with_its_own_ids_and_a_fresh_correlation(self, mock_auth_handler):
+        """The terminate addresses exactly the persisted ids, not anything in memory."""
+        client, persistence, sent = self._client_with_records(
+            mock_auth_handler,
+            [
+                PersistedSession(
+                    session_id="orphan-1", tag_id="tag-1", device_id=MOCK_BRIDGE_ID, timestamp=time.time() - 10
+                )
+            ],
+        )
+
+        await client._cleanup_orphaned_sessions()
+
+        assert len(sent) == 1
+        msg = sent[0]
+        assert msg["action"] == "rtc"
+        assert msg["data"] == {"type": "terminate"}
+        assert msg["session_id"] == "orphan-1"
+        assert msg["tag_id"] == "tag-1"
+        assert msg["device_id"] == MOCK_BRIDGE_ID
+        assert msg["correlation_id"]
+        assert persistence.records == {}
+
+    async def test_a_stale_orphan_is_dropped_without_a_terminate(self, mock_auth_handler):
+        """Past the window the bridge has reaped the session on its own."""
+        client, persistence, sent = self._client_with_records(
+            mock_auth_handler,
+            [
+                PersistedSession(
+                    session_id="stale", tag_id="tag-1", device_id=MOCK_BRIDGE_ID, timestamp=time.time() - 301
+                )
+            ],
+        )
+
+        await client._cleanup_orphaned_sessions()
+
+        assert sent == []
+        assert persistence.records == {}
+
+    async def test_a_live_session_is_never_terminated_by_the_cleanup(self, mock_auth_handler):
+        """A record matching a session this client holds clears the record only."""
+        client, persistence, sent = self._client_with_records(
+            mock_auth_handler,
+            [
+                PersistedSession(
+                    session_id="live-sess", tag_id="live-tag", device_id=MOCK_BRIDGE_ID, timestamp=time.time()
+                )
+            ],
+        )
+        client.set_session_from_push(
+            session_id="live-sess", tag_id="live-tag", correlation_id="live-corr", device_id=MOCK_BRIDGE_ID
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        await client._cleanup_orphaned_sessions()
+
+        assert sent == []
+        assert persistence.records == {}
+
+    async def test_a_record_without_tag_and_device_is_dropped_without_a_terminate(self, mock_auth_handler):
+        """Without the pair there is no valid terminate to build."""
+        client, persistence, sent = self._client_with_records(
+            mock_auth_handler,
+            [PersistedSession(session_id="idless", tag_id=None, device_id=None, timestamp=time.time())],
+        )
+
+        await client._cleanup_orphaned_sessions()
+
+        assert sent == []
+        assert persistence.records == {}
+
+    async def test_mixed_records_are_handled_individually(self, mock_auth_handler):
+        """Only the fresh, addressable orphan is terminated; every record is dropped."""
+        client, persistence, sent = self._client_with_records(
+            mock_auth_handler,
+            [
+                PersistedSession(
+                    session_id="stale", tag_id="tag-s", device_id=MOCK_BRIDGE_ID, timestamp=time.time() - 900
+                ),
+                PersistedSession(
+                    session_id="fresh", tag_id="tag-f", device_id=MOCK_BRIDGE_ID, timestamp=time.time() - 5
+                ),
+                PersistedSession(session_id="idless", tag_id=None, device_id=None, timestamp=time.time() - 5),
+            ],
+        )
+
+        await client._cleanup_orphaned_sessions()
+
+        assert [m["session_id"] for m in sent] == ["fresh"]
+        assert persistence.cleared == ["stale", "fresh", "idless"]
+        assert persistence.records == {}
+
+    async def test_a_failing_load_does_not_raise(self, mock_auth_handler):
+        """An unreadable store skips the cleanup instead of breaking connect()."""
+        client, _persistence, sent = self._client_with_records(
+            mock_auth_handler,
+            [PersistedSession(session_id="x", tag_id="t", device_id=MOCK_BRIDGE_ID, timestamp=time.time())],
+            fail_load=True,
+        )
+        await client._cleanup_orphaned_sessions()
+
+        assert sent == []
+
+    async def test_a_failing_terminate_still_drops_the_record_and_moves_on(self, mock_auth_handler):
+        """A broken socket cannot leave records behind for endless retries."""
+
+        async def broken_send(msg):
+            raise PyBticinoException("Signaling WS not connected")
+
+        client, persistence, _sent = self._client_with_records(
+            mock_auth_handler,
+            [PersistedSession(session_id="x", tag_id="t", device_id=MOCK_BRIDGE_ID, timestamp=time.time() - 5)],
+        )
+        client._send = broken_send
+
+        await client._cleanup_orphaned_sessions()
+
+        assert persistence.cleared == ["x"]
+        assert "x" not in persistence.records
+
+    async def test_a_client_without_a_hook_skips_the_cleanup(self, mock_auth_handler):
+        """Without a hook nothing is loaded, terminated or stored."""
+        client = SignalingClient(auth_handler=mock_auth_handler)
+        _capture_sends(client)
+
+        await client._cleanup_orphaned_sessions()
+
+        assert client._sessions == {}

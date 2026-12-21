@@ -35,7 +35,7 @@ logging.basicConfig(
 
 # --- Fake Data for Simulation ---
 FAKE_HOME_ID = "FAKE_HOME_ID_123"
-FAKE_MODULE_ID = "00:03:50:d9:a6:3b"
+FAKE_MODULE_ID = "00:03:50:00:00:01"
 FAKE_USER_ID = "FAKE_USER_ID_456"
 
 # Use current time for fake events

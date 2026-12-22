@@ -281,6 +281,11 @@ button sends it on the session it has just answered.
     caller that does not watch the push WS can simply wait until its own media
     is flowing, which is also when the app's button becomes pressable.
 
+    An `ok` ack does not prove the call was taken off hold. On a BNC1 an
+    `unmute` sent 661 ms before the `incoming_call` push was acked `ok` and
+    dropped all the same: no `accepted_call`, and the ring ended as
+    `missed_call`. Only the device's `accepted_call` confirms it.
+
 ### ICE Candidate
 
 Exchanged bidirectionally for trickle ICE.

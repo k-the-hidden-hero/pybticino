@@ -569,9 +569,10 @@ class SignalingClient:
             returned rather than raised: the ack carries the reason, and only
             the caller can act on it. A stale OAuth token, for instance, acks
             with ``{"code": 2, "message": "Invalid access_token"}``. To recover,
-            reconnect the socket, call `set_session_from_push` again with the
-            push's fields (a disconnect forgets every session), and answer
-            again.
+            call `resubscribe`, which renews the token on the same socket and
+            keeps the sessions, and answer again. Reconnecting also works, but
+            a disconnect forgets every session, so `set_session_from_push`
+            would have to be called again with the push's fields first.
 
         Raises:
             PyBticinoException: If there is no session to answer, an answer to
@@ -668,6 +669,15 @@ class SignalingClient:
         then. Waiting until the answering client's media is flowing is merely
         an easy way to be after that push, and is the point at which the app's
         own button becomes pressable.
+
+        An ``ok`` ack does not prove the call was taken off hold: the cloud
+        acks the command, not what the device did with it. On a BNC1, an
+        ``unmute`` sent 661 ms before the ``incoming_call`` push was acked
+        ``ok`` and dropped all the same; the device never reported
+        ``accepted_call`` and the ring ended as ``missed_call``. Since a
+        second ``unmute`` is refused, the ordering is the caller's to get
+        right: hold the command until ``incoming_call`` has arrived, and
+        treat ``accepted_call`` as the proof.
 
         Args:
             value: The player command. ``"unmute"`` takes a call off hold.

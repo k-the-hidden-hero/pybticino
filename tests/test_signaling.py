@@ -1054,16 +1054,19 @@ class TestSessionPersistence:
 
         assert [r.session_id for r in persistence.saved] == ["sess-1", "sess-2"]
 
-    async def test_a_session_set_from_a_push_is_persisted_without_blocking_the_caller(self, mock_auth_handler):
-        """set_session_from_push stays synchronous: the save runs as its own task."""
+    async def test_an_incoming_call_is_persisted_when_answered_not_when_it_rings(self, mock_auth_handler):
+        """A call that only rang here may be up on the indoor unit: it is not ours to end."""
         persistence = RecordingPersistence()
         client = SignalingClient(auth_handler=mock_auth_handler, session_persistence=persistence)
+        _capture_sends(client)
 
         client.set_session_from_push(
             session_id="push-sess", tag_id="push-tag", correlation_id="push-corr", device_id=MOCK_BRIDGE_ID
         )
-        for _ in range(10):
-            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert persistence.saved == []
+
+        await client.send_answer("sdp", session_id="push-sess", wait_for_ack=False)
 
         assert len(persistence.saved) == 1
         record = persistence.saved[0]
@@ -1083,8 +1086,6 @@ class TestSessionPersistence:
         client.set_session_from_push(
             session_id="push-sess", tag_id="push-tag", correlation_id="push-corr", device_id=MOCK_BRIDGE_ID
         )
-        for _ in range(10):
-            await asyncio.sleep(0)
         _capture_sends(client)
 
         await client.send_terminate("push-sess")
@@ -1154,7 +1155,7 @@ class TestOrphanCleanup:
         assert persistence.records == {}
 
     async def test_a_live_session_is_never_terminated_by_the_cleanup(self, mock_auth_handler):
-        """A record matching a session this client holds clears the record only."""
+        """A session this client holds is left alone, and its record stays for the next unclean stop."""
         client, persistence, sent = self._client_with_records(
             mock_auth_handler,
             [
@@ -1166,13 +1167,11 @@ class TestOrphanCleanup:
         client.set_session_from_push(
             session_id="live-sess", tag_id="live-tag", correlation_id="live-corr", device_id=MOCK_BRIDGE_ID
         )
-        for _ in range(10):
-            await asyncio.sleep(0)
 
         await client._cleanup_orphaned_sessions()
 
         assert sent == []
-        assert persistence.records == {}
+        assert list(persistence.records) == ["live-sess"]
 
     async def test_a_record_without_tag_and_device_is_dropped_without_a_terminate(self, mock_auth_handler):
         """Without the pair there is no valid terminate to build."""

@@ -91,7 +91,7 @@ class SignalingClient:
             on_event: Async callback for other signaling events (rescind, terminate).
                       Called with (session_id, event_type, full_data).
             session_persistence: Optional storage for open sessions. When
-                       provided, every session learned by this client is saved,
+                       provided, every session this client opens or answers is saved,
                        and on each connect the persisted sessions this process
                        does not hold are terminated, so the peer slot left
                        behind by an unclean stop is freed as soon as the client
@@ -110,10 +110,6 @@ class SignalingClient:
         self._listener_task: asyncio.Task | None = None
         self._connection_lock = asyncio.Lock()
         self._is_connected = False
-
-        # Saves scheduled from synchronous call sites, kept referenced until
-        # done so the event loop cannot garbage-collect them mid-flight.
-        self._persistence_tasks: set[asyncio.Task] = set()
 
         # Correlation ids for outgoing offers: numeric strings, like the app's,
         # unique per client. Acks are matched on them, so they must not repeat.
@@ -655,6 +651,13 @@ class SignalingClient:
         try:
             await self._send(message)
             _LOGGER.info("Answer sent for session %s", sid)
+            # Only now is the call ours to end: one that rings here and is taken
+            # on the indoor unit must not be terminated by a later connect.
+            await self._persistence_save(
+                PersistedSession(
+                    session_id=sid, tag_id=session.tag_id, device_id=session.device_id, timestamp=time.time()
+                )
+            )
             if ack_future is None:
                 return None
             ack = await asyncio.wait_for(ack_future, timeout=timeout)
@@ -888,10 +891,6 @@ class SignalingClient:
         self._tag_id = tag_id
         self._correlation_id = correlation_id
         self._device_id = device_id
-        # This method is synchronous, so the save runs as its own task; the
-        # hook call itself is best effort, never blocking the caller.
-        if self._session_persistence is not None:
-            self._schedule_persistence_save(session_id, tag_id, device_id)
         _LOGGER.debug(
             "Session set from push: session_id=%s, device_id=%s",
             session_id,
@@ -916,30 +915,14 @@ class SignalingClient:
         except Exception:
             _LOGGER.warning("Could not clear the persisted record for session %s", session_id, exc_info=True)
 
-    def _schedule_persistence_save(self, session_id: str, tag_id: str | None, device_id: str | None) -> None:
-        """Schedule a save from where an await is not available.
-
-        The record is built before touching the loop so a scheduling failure
-        cannot leave a half-written one with the caller.
-        """
-        record = PersistedSession(session_id=session_id, tag_id=tag_id, device_id=device_id, timestamp=time.time())
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            _LOGGER.debug("No running loop; session %s was not persisted", session_id)
-            return
-        task = loop.create_task(self._persistence_save(record))
-        self._persistence_tasks.add(task)
-        task.add_done_callback(self._persistence_tasks.discard)
-
     async def _cleanup_orphaned_sessions(self) -> None:
         """Terminate persisted sessions this process cannot close itself.
 
         Read like the official app's own reconnect cleanup, with a wider
         age window. Each stored record, oldest first:
 
-        - a session this client already holds is live, not orphaned: only
-          the record is cleared, nothing is sent;
+        - a session this client already holds is live, not orphaned: nothing
+          is sent and the record stays, until ``send_terminate`` clears it;
         - a record older than ``orphan_session_max_age`` is dropped without
           a terminate, as the bridge's own expiry has claimed the session
           by then;
@@ -975,8 +958,10 @@ class SignalingClient:
         now = time.time()
         for record in sorted(records, key=lambda r: r.timestamp):
             if record.session_id in self._sessions:
-                _LOGGER.debug("Persisted session %s is live here; dropping the record only", record.session_id)
-            elif now - record.timestamp >= self._orphan_session_max_age:
+                # Still open on this client, which reconnected under it: an
+                # unclean stop from here on needs the record.
+                continue
+            if now - record.timestamp >= self._orphan_session_max_age:
                 _LOGGER.debug("Persisted session %s is stale; dropping the record", record.session_id)
             elif record.tag_id is None or record.device_id is None:
                 _LOGGER.debug(

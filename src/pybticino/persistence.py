@@ -8,7 +8,7 @@ crash, a kill, a reload, a dropped signaling socket — loses the ids it would
 need to end a session the server still holds open.
 
 A caller that can store the open sessions across restarts plugs in a
-:class:`SessionPersistence`: the client persists every session it learns,
+:class:`SessionPersistence`: the client persists every session it opens or answers,
 and on each connect terminates the persisted ones it no longer holds, so the
 peer slot left behind by an unclean stop is freed as soon as the process is
 back, instead of waiting for the bridge's own expiry. A terminate that

@@ -949,10 +949,12 @@ class SignalingClient:
           for exactly the stored ids, and the record is cleared.
 
         The terminate is fire-and-forget: no decision downstream of it
-        depends on its ack. The ack's correlation echo varies with the
-        server-side state of the session — the terminate's own id when
-        the server has already dropped it, the opening offer's on a live
-        one — so waiting for it would be a solution without a problem.
+        depends on its ack. Measured live on an EasyKit/BDIY (Nov 11), the
+        ack echoes the terminate's own correlation id in both server-side
+        states: on a session the server still holds (ack status ok) and on
+        one it has already dropped (harmless "Nil session") — unlike an
+        answer's ack, which arrives under the opening offer's correlation
+        id. Waiting for it would be a solution without a problem.
         A terminate for a session the bridge no longer holds is,
         harmlessly, acked with ``{"code": 21, "message": "Nil session"}``.
         The record is cleared even when the terminate cannot be sent: a

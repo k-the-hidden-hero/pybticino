@@ -458,12 +458,13 @@ is not live on this client and younger than `orphan_session_max_age` (default 30
 wider than the app's 30 s on purpose, because a terminate for an already-expired session
 is a harmless `Nil session` ack and real restarts take longer than the app's window).
 The terminate is fire-and-forget: no decision downstream of it depends on its
-ack — and the ack's correlation echo depends on server-side state (the
-terminate's own id on an already-expired session, presumably the opening
-offer's on a live one), so a pending-ack match would be a solution without a
-problem. Storage failures anywhere on the hook are logged and swallowed; they
-must never cost the caller its connection. Without a hook the client behaves
-exactly as before.
+ack. Measured live on an EasyKit/BDIY (Nov 11), the ack echoes the terminate's
+own correlation id in both server-side states — on a session the server still
+holds (ack status ok) and on one already dropped (harmless `Nil session`) —
+whereas an answer's ack arrives under the opening offer's correlation id; a
+pending-ack match would be a solution without a problem. Storage failures
+anywhere on the hook are logged and swallowed; they must never cost the caller
+its connection. Without a hook the client behaves exactly as before.
 
 ## Device Timeout
 

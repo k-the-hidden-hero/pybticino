@@ -13,6 +13,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `session_persistence` provided, `SignalingClient` saves every session it
   learns, clears a record on a clean terminate, and on each connect
   terminates persisted sessions it no longer holds (younger than
-  `orphan_session_max_age`, default 300 s), so an unclean stop cannot leak
-  a bridge peer slot ("Max number of peers reached"). Without the hook,
+  `orphan_session_max_age`, default 300 s), so an unclean stop does not leave
+  a bridge peer slot occupied past the cleanup window. Without the hook,
   behavior is unchanged.

@@ -24,7 +24,6 @@ Requires Python 3.13 or later.
 - **Device control**: lock/unlock doors, turn lights on/off
 - **Events**: fetch call history with snapshots and vignettes
 - **WebSocket**: real-time push notifications (call events, connection status, state changes)
-- **Re-subscribe**: refresh OAuth token on existing connection without reconnecting
 - **WebRTC signaling**: offer/answer/ICE exchange for live video calls (experimental)
 
 ## Quick start
@@ -81,17 +80,14 @@ async def main():
     auth = AuthHandler("your_email@example.com", "your_password")
     ws = WebsocketClient(auth, on_message)
 
-    # Option 1: run forever with auto-reconnect (recommended)
-    await ws.run_forever(reconnect_delay=30)
-
-    # Option 2: manual connect + listen
-    await ws.connect()
-    task = ws.get_listener_task()
-    if task:
-        await task
-    await ws.disconnect()
-
-    await auth.close_session()
+    try:
+        # Reconnects by itself, and raises AuthError when the password no
+        # longer works. To reconnect yourself, use ws.connect() and
+        # await ws.get_listener_task(), which ends when the connection does.
+        await ws.run_forever(reconnect_delay=30)
+    finally:
+        await ws.disconnect()
+        await auth.close_session()
 
 asyncio.run(main())
 ```
@@ -108,6 +104,14 @@ await ws.disconnect()
 ws = fresh
 ```
 
+## Errors
+
+| Exception | Meaning |
+|-----------|---------|
+| `AuthError` | The cloud rejected the username and password |
+| `ApiError` | A request failed. `status_code` is the server's, 408 for a timeout, 0 without a usable response, 200 when the cloud accepted the request and refused the command. `token_rejected` says whether the access token was the reason |
+| `PyBticinoException` | The base of both, raised for everything else |
+
 ## API endpoints
 
 | Method | Endpoint | Description |
@@ -116,7 +120,7 @@ ws = fresh
 | `async_get_home_status(home_id)` | `/syncapi/v1/homestatus` | Get module status |
 | `async_set_module_state(home_id, module_id, state)` | `/syncapi/v1/setstate` | Control devices |
 | `async_get_events(home_id, size)` | `/api/getevents` | Get event history |
-| `async_get_turn_servers()` | `/turn` | Fetch TURN/STUN ICE server credentials for WebRTC |
+| `async_get_turn_servers()` | `app-turn.netatmo.net/api/getcredentials` | Fetch TURN/STUN ICE server credentials for WebRTC |
 
 ## WebSocket event types
 

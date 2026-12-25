@@ -130,7 +130,7 @@ FAKE_GET_EVENTS_RESPONSE_WITHOUT_CALL = {
 USERNAME = os.getenv("BTICINOUSER")
 PASSWORD = os.getenv("BTICINOPASSWORD")
 # Optionally, specify a Home ID, otherwise the first one found will be used
-HOME_ID_ENV = os.getenv("BTICINO_HOME_ID")
+HOME_ID_ENV = os.getenv("BTICINOHOMEID")
 
 # Global variable to signal shutdown
 shutdown_event = asyncio.Event()

@@ -235,4 +235,4 @@ Pushes that both connections deliver in the meantime are copies. A consumer has 
 
 Whether a subscription stops delivering once its token expires is not known.
 
-The push WebSocket does **not** use application-level ping/pong messages. The official app relies on TCP keepalive. Sending WebSocket pings can cause the server to drop the connection after approximately 10 minutes.
+The push WebSocket does **not** use application-level ping/pong messages. The official app relies on TCP keepalive, and `WebsocketClient` turns it on: a dead connection closes after about two minutes, and the listener task ends. Sending WebSocket pings can cause the server to drop the connection after approximately 10 minutes.

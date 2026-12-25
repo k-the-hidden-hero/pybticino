@@ -11,13 +11,13 @@ create a real PeerConnection. This script uses a minimal synthetic SDP
 to demonstrate the signaling protocol.
 
 Usage:
-    export BTICINO_USERNAME=your@email.com
-    export BTICINO_PASSWORD=yourpassword
+    export BTICINOUSER=your@email.com
+    export BTICINOPASSWORD=yourpassword
     python webrtc_offer_mode.py
 
 Optional environment variables:
-    BTICINO_HOME_ID     - Specific home ID (uses first found if not set)
-    BTICINO_MODULE_ID   - Specific external unit module ID to call
+    BTICINOHOMEID    - Specific home ID (uses first found if not set)
+    BTICINOMODULEID  - Specific external unit module ID to call
 """
 
 import asyncio
@@ -35,10 +35,10 @@ logging.basicConfig(
 _LOGGER = logging.getLogger(__name__)
 
 # Read credentials from environment
-USERNAME = os.getenv("BTICINO_USERNAME")
-PASSWORD = os.getenv("BTICINO_PASSWORD")
-HOME_ID = os.getenv("BTICINO_HOME_ID")
-MODULE_ID = os.getenv("BTICINO_MODULE_ID")
+USERNAME = os.getenv("BTICINOUSER")
+PASSWORD = os.getenv("BTICINOPASSWORD")
+HOME_ID = os.getenv("BTICINOHOMEID")
+MODULE_ID = os.getenv("BTICINOMODULEID")
 
 # Minimal SDP offer for signaling demonstration.
 # In a real application, this would come from a PeerConnection.createOffer().
@@ -96,7 +96,7 @@ async def main() -> None:
     """Run the offer mode example."""
     if not USERNAME or not PASSWORD:
         _LOGGER.error(
-            "Set BTICINO_USERNAME and BTICINO_PASSWORD environment variables"
+            "Set BTICINOUSER and BTICINOPASSWORD environment variables"
         )
         sys.exit(1)
 
@@ -129,28 +129,22 @@ async def main() -> None:
 
         _LOGGER.info("Using home: %s (%s)", home.name, home_id)
 
-        # Find bridge device (BNC1 type, identified by MAC address format)
-        bridge_id = None
-        external_units = []
-        for module in home.modules:
-            if module.type == "BNC1":
-                bridge_id = module.id
-                _LOGGER.info("Found bridge: %s (%s)", module.name, module.id)
-            # External units have BNEU type
-            variant = module.raw_data.get("variant_type", "")
-            if "bneu" in variant.lower() or module.type == "BNEU":
-                external_units.append(module)
-                _LOGGER.info("Found external unit: %s (%s)", module.name, module.id)
+        # An external unit (BNEU) knows the bridge the offer has to go to,
+        # whatever the model of the bridge is.
+        external_units = [
+            module
+            for module in home.modules
+            if module.bridge and (module.type == "BNEU" or "bneu" in module.raw_data.get("variant", ""))
+        ]
+        for module in external_units:
+            _LOGGER.info("Found external unit: %s (%s)", module.name, module.id)
 
-        if not bridge_id:
-            _LOGGER.error("No bridge device (BNC1) found in this home")
+        unit = next((u for u in external_units if MODULE_ID in (None, u.id)), None)
+        if not unit:
+            _LOGGER.error("External unit not found in this home")
             return
-
-        # Select module to call
-        module_id = MODULE_ID
-        if not module_id and external_units:
-            module_id = external_units[0].id
-            _LOGGER.info("Using first external unit: %s", module_id)
+        module_id, bridge_id = unit.id, unit.bridge
+        _LOGGER.info("Using external unit %s of bridge %s", module_id, bridge_id)
 
         # Step 2: Fetch TURN servers (optional, needed for NAT traversal)
         _LOGGER.info("Fetching TURN/STUN server credentials...")

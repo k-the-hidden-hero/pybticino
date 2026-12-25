@@ -196,6 +196,36 @@ async def test_get_home_status(authenticated_account):
     assert len(modules) == 3
 
 
+async def test_an_offline_bridge_is_reported_as_not_reachable(authenticated_account):
+    """The cloud leaves it out of the modules, and only names it in the errors."""
+    account = authenticated_account
+    with aioresponses() as m:
+        m.post(HOMESDATA_URL, payload=build_homesdata_response())
+        await account.async_update_topology()
+        m.post(
+            HOMESTATUS_URL,
+            payload={
+                "status": "ok",
+                "body": {"home": {"id": MOCK_HOME_ID}, "errors": [{"code": 2, "id": MOCK_BRIDGE_ID}]},
+            },
+        )
+        status = await account.async_get_home_status(MOCK_HOME_ID)
+    assert status["body"]["home"]["modules"] == [{"id": MOCK_BRIDGE_ID, "reachable": False}]
+
+
+@pytest.mark.parametrize("errors", [["odd"], {"code": 2}, "odd", [{"code": 5, "id": MOCK_LOCK_ID}], [{"code": 2}]])
+async def test_other_errors_leave_the_home_status_alone(authenticated_account, errors):
+    """Only one code is known to mean offline."""
+    account = authenticated_account
+    answer = build_homestatus_response()
+    answer["body"]["errors"] = errors
+    with aioresponses() as m:
+        m.post(HOMESDATA_URL, payload=build_homesdata_response())
+        await account.async_update_topology()
+        m.post(HOMESTATUS_URL, payload=answer)
+        assert await account.async_get_home_status(MOCK_HOME_ID) == answer
+
+
 async def test_get_home_status_omits_device_types_by_default(authenticated_account):
     """Regression test for issue #54: homestatus payload must NOT filter by default."""
     account = authenticated_account
@@ -276,18 +306,6 @@ async def test_set_module_state(authenticated_account):
         )
 
     assert result["status"] == "ok"
-
-
-async def test_set_module_state_unknown_home(authenticated_account):
-    """Test setting state for unknown home raises ValueError."""
-    account = authenticated_account
-
-    with pytest.raises(ValueError, match="not found"):
-        await account.async_set_module_state(
-            home_id="unknown",
-            module_id=MOCK_LOCK_ID,
-            state={"lock": False},
-        )
 
 
 async def test_set_module_state_api_error(authenticated_account):

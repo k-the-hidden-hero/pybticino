@@ -55,7 +55,7 @@ nav:
     - Signaling Protocol: webrtc-signaling.md
     - Audio Mechanism: webrtc-audio.md
     - Reverse Engineering Notes: reverse-engineering-notes.md
-  - Changelog: changelog.md
+  - Releases: https://github.com/k-the-hidden-hero/pybticino/releases
 
 markdown_extensions:
   - admonition

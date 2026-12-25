@@ -7,7 +7,7 @@ from aioresponses import aioresponses
 import pytest
 
 from pybticino import AuthHandler
-from pybticino.exceptions import AuthError
+from pybticino.exceptions import ApiError, AuthError
 
 from .conftest import (
     MOCK_ACCESS_TOKEN,
@@ -77,8 +77,10 @@ async def test_authenticate_server_error():
     with aioresponses() as m:
         m.post(TOKEN_URL, status=500, body="Internal Server Error")
 
-        with pytest.raises(AuthError):
+        with pytest.raises(ApiError) as err:
             await handler.get_access_token()
+
+    assert err.value.status_code == 500
 
     await handler.close_session()
 
@@ -90,7 +92,7 @@ async def test_authenticate_missing_tokens_in_response():
     with aioresponses() as m:
         m.post(TOKEN_URL, payload={"status": "ok"})
 
-        with pytest.raises(AuthError, match="Missing tokens"):
+        with pytest.raises(ApiError, match="Missing tokens"):
             await handler.get_access_token()
 
     await handler.close_session()
@@ -105,8 +107,10 @@ async def test_authenticate_network_error():
 
         m.post(TOKEN_URL, exception=ClientConnectionError("Connection refused"))
 
-        with pytest.raises(AuthError, match="Request error"):
+        with pytest.raises(ApiError, match="Connection refused") as err:
             await handler.get_access_token()
+
+    assert err.value.status_code == 0
 
     await handler.close_session()
 
@@ -161,7 +165,7 @@ async def test_token_refresh_does_not_log_tokens(caplog):
         )
         await handler.get_access_token()
 
-    assert "Token refresh response received" in caplog.text
+    assert "Token response received" in caplog.text
     assert refreshed_access_token not in caplog.text
     assert refreshed_refresh_token not in caplog.text
     await handler.close_session()

@@ -82,7 +82,7 @@ async def test_connect_and_subscribe():
 
     client = WebsocketClient(handler, cb)
 
-    mock_ws = AsyncMock()
+    mock_ws = AsyncMock(transport=MagicMock())
     mock_ws.state = MagicMock()
     mock_ws.send = AsyncMock()
     mock_ws.recv = AsyncMock(return_value=json.dumps({"status": "ok"}))
@@ -113,7 +113,7 @@ async def test_subscribe_does_not_log_access_token(caplog):
         pass
 
     client = WebsocketClient(handler, cb)
-    mock_ws = AsyncMock()
+    mock_ws = AsyncMock(transport=MagicMock())
     mock_ws.state = MagicMock()
     mock_ws.send = AsyncMock()
     mock_ws.recv = AsyncMock(return_value=json.dumps({"status": "ok"}))
@@ -123,7 +123,7 @@ async def test_subscribe_does_not_log_access_token(caplog):
     with patch("pybticino.websocket.websockets.connect", new_callable=AsyncMock, return_value=mock_ws):
         await client.connect()
 
-    assert "'access_token': '<redacted>'" in caplog.text
+    assert "Subscription response" in caplog.text
     assert MOCK_ACCESS_TOKEN not in caplog.text
     await client.disconnect()
 
@@ -175,7 +175,7 @@ async def test_subscribe_failure_raises():
 
     client = WebsocketClient(handler, cb)
 
-    mock_ws = AsyncMock()
+    mock_ws = AsyncMock(transport=MagicMock())
     mock_ws.state = MagicMock()
     mock_ws.send = AsyncMock()
     mock_ws.recv = AsyncMock(return_value=json.dumps({"status": "error", "msg": "bad token"}))
@@ -205,7 +205,7 @@ async def test_listener_receives_messages():
 
     test_message = {"type": "push", "data": {"event": "call"}}
 
-    mock_ws = AsyncMock()
+    mock_ws = AsyncMock(transport=MagicMock())
     mock_ws.state = MagicMock()
     mock_ws.send = AsyncMock()
     mock_ws.recv = AsyncMock(return_value=json.dumps({"status": "ok"}))
@@ -240,7 +240,7 @@ async def test_listener_handles_invalid_json():
 
     client = WebsocketClient(handler, cb)
 
-    mock_ws = AsyncMock()
+    mock_ws = AsyncMock(transport=MagicMock())
     mock_ws.state = MagicMock()
     mock_ws.send = AsyncMock()
     mock_ws.recv = AsyncMock(return_value=json.dumps({"status": "ok"}))
@@ -282,14 +282,14 @@ async def test_run_forever_connects_and_reconnects():
             client._listener_task = asyncio.create_task(asyncio.Event().wait())
             connected_twice.set()
 
-    with patch.object(client, "connect", side_effect=fake_connect) as connect_mock:
+    with patch.object(client, "_connect", side_effect=fake_connect) as connect_mock:
         run_task = asyncio.create_task(client.run_forever(reconnect_delay=0))
         await asyncio.wait_for(connected_twice.wait(), timeout=2)
         await client.disconnect()
         await asyncio.wait_for(run_task, timeout=2)
 
     assert connect_mock.await_count == 2
-    assert client._run_forever_active is False
+    assert client._run_forever_stop.is_set()
 
 
 async def test_disconnect_interrupts_run_forever_reconnect_delay():
@@ -306,10 +306,10 @@ async def test_disconnect_interrupts_run_forever_reconnect_delay():
         attempted.set()
         raise PyBticinoException("temporary failure")
 
-    with patch.object(client, "connect", side_effect=failing_connect):
+    with patch.object(client, "_connect", side_effect=failing_connect):
         run_task = asyncio.create_task(client.run_forever(reconnect_delay=3600))
         await asyncio.wait_for(attempted.wait(), timeout=2)
         await client.disconnect()
         await asyncio.wait_for(run_task, timeout=2)
 
-    assert client._run_forever_active is False
+    assert client._run_forever_stop.is_set()

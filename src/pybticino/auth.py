@@ -1,8 +1,11 @@
 """Async Authentication handler for pybticino."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
+import json
 import logging
 import time
+from typing import Any
 
 import aiohttp
 
@@ -14,9 +17,11 @@ from .const import (
     get_client_id,
     get_client_secret,
 )
-from .exceptions import ApiError, AuthError
+from .exceptions import ApiError, AuthError, PyBticinoException
 
 _LOGGER = logging.getLogger(__name__)
+
+_MIN_TOKEN_LIFETIME = 120  # seconds
 
 
 class AuthHandler:
@@ -81,6 +86,7 @@ class AuthHandler:
         # Use provided session or create a new one
         self._session = session
         self._managed_session = session is None  # Flag to know if we should close the session
+        self._token_lock = asyncio.Lock()  # One login or refresh at a time
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Get the current `aiohttp.ClientSession` or create one if needed.
@@ -137,7 +143,12 @@ class AuthHandler:
         _LOGGER.debug("Tokens injected via set_tokens (expires_at=%s)", expires_at)
 
     async def _notify_token_change(self) -> None:
-        """Call the token_callback if one was provided."""
+        """Call the token_callback if one was provided.
+
+        Never with the token lock held: the callback may ask for the token. Two
+        calls can overlap when the first is slow, the later one with the newer
+        tokens.
+        """
         if self._token_callback and self._access_token and self._refresh_token:
             token_data = {
                 "access_token": self._access_token,
@@ -163,7 +174,7 @@ class AuthHandler:
             return True
         return time.time() >= (self._token_expires_at - 60)
 
-    async def get_access_token(self) -> str:
+    async def get_access_token(self, *, rejected_token: str | None = None) -> str:
         """Return a valid access token, automatically authenticating or refreshing.
 
         This method checks if the current token is valid. If it's expired or
@@ -171,38 +182,45 @@ class AuthHandler:
         If refreshing fails or no refresh token is available, it performs a full
         authentication using the username and password.
 
+        Callers that arrive while the token is being renewed wait for that
+        renewal and share its result: a refresh token may be good for one use.
+
+        Args:
+            rejected_token: A token the cloud has just refused although it had
+                not expired. If it is still the current one, it is renewed;
+                if somebody else renewed it meanwhile, the new one is returned.
+
         Returns:
             str: A valid access token.
 
         Raises:
-            AuthError: If authentication or token refresh fails persistently.
+            AuthError: If the cloud rejects the username and password.
+            ApiError: If the token cannot be obtained for any other reason.
 
         """
-        if self._is_token_expired():
-            _LOGGER.debug("Token is expired or nearing expiration.")
-            if self._refresh_token:
-                try:
-                    await self._refresh_access_token()
-                except (AuthError, ApiError) as e:
-                    _LOGGER.warning(
-                        "Token refresh failed (%s), attempting full authentication.",
-                        type(e).__name__,
-                    )
-                    await self.authenticate()  # Fallback to full auth
-            else:
-                _LOGGER.debug(
-                    "No refresh token available, performing full authentication.",
-                )
-                await self.authenticate()
-        elif not self._access_token:
-            _LOGGER.debug("No access token found, performing full authentication.")
-            await self.authenticate()
+        if (token := self._usable_token(rejected_token)) is not None:
+            return token
 
-        if not self._access_token:
-            # Should not happen if authenticate/refresh worked, but safety check
-            err_msg = "Failed to obtain a valid access token."
-            raise AuthError(err_msg)
+        async with self._token_lock:
+            if (token := self._usable_token(rejected_token)) is not None:
+                return token
+            token = await self._renew()
+        await self._notify_token_change()
+        return token
 
+    async def _renew(self) -> str:
+        """Refresh the tokens, or else log in again (caller holds the token lock)."""
+        if self._refresh_token:
+            try:
+                return await self._refresh_access_token()
+            except PyBticinoException as err:
+                _LOGGER.warning("Token refresh failed (%s), attempting full authentication.", err)
+        return await self._login()
+
+    def _usable_token(self, rejected_token: str | None) -> str | None:
+        """Return the current token, unless it expired or is the refused one."""
+        if self._access_token == rejected_token or self._is_token_expired():
+            return None
         return self._access_token
 
     async def authenticate(self) -> None:
@@ -213,229 +231,100 @@ class AuthHandler:
         It stores the tokens and their expiration time internally.
 
         Raises:
-            AuthError: If authentication fails due to invalid credentials,
-                       network errors, timeouts, or unexpected issues.
-            ApiError: If the API returns a non-success status code other than
-                      common authentication failures handled by AuthError.
+            AuthError: If the cloud rejects the username and password.
+            ApiError: If the login fails for any other reason. The status code
+                is the server's, 408 for a timeout, 0 when there was no usable
+                response.
 
         """
-        url = BASE_URL + TOKEN_ENDPOINT
-        payload = {
-            "grant_type": "password",
-            "username": self._username,
-            "password": self._password,
-            "client_id": self._client_id,
-            "client_secret": self._client_secret,
-            "scope": self._scope,
-            "app_version": self._app_version,
-        }
-        headers = {"Content-Type": "application/x-www-form-urlencoded"}
-        session = await self._get_session()
+        async with self._token_lock:
+            await self._login()
+        await self._notify_token_change()
 
+    async def _login(self) -> str:
+        """Log in with the username and password (caller holds the token lock)."""
         try:
-            _LOGGER.debug("Requesting token from %s", url)
-            async with session.post(
-                url,
-                data=payload,
-                headers=headers,
-                timeout=10,
-            ) as response:
-                if response.status >= 400:
-                    error_text = await response.text()
-                    _LOGGER.error(
-                        "HTTP error %s during authentication: %s",
-                        response.status,
-                        error_text,
-                    )
-                    try:
-                        error_data = await response.json()
-                        if response.status == 400 and error_data.get("error") == "invalid_grant":
-                            err_msg = "Authentication failed: Invalid credentials or grant"
-                            raise AuthError(err_msg)
-                        # Raise generic ApiError for other 4xx/5xx based on JSON if possible
-                        raise ApiError(
-                            response.status,
-                            error_data.get("error", error_text),
-                        )
-                    except (
-                        aiohttp.ContentTypeError,
-                        ValueError,
-                    ) as parse_err:  # Handle non-JSON errors
-                        raise ApiError(response.status, error_text) from parse_err
+            token = await self._request_tokens(
+                {
+                    "grant_type": "password",
+                    "username": self._username,
+                    "password": self._password,
+                    "scope": self._scope,
+                    "app_version": self._app_version,
+                }
+            )
+        except ApiError as err:
+            if err.status_code == 400 and err.error_message == "invalid_grant":
+                err_msg = "Authentication failed: Invalid credentials or grant"
+                raise AuthError(err_msg) from err
+            raise
+        _LOGGER.info("Authentication successful. Access token obtained.")
+        return token
 
-                token_data = await response.json()
-                _LOGGER.debug(
-                    "Token response received (expires_in=%s, token_type=%s)",
-                    token_data.get("expires_in"),
-                    token_data.get("token_type"),
-                )
+    async def _refresh_access_token(self) -> str:
+        """Renew the tokens with the refresh token (caller holds the token lock).
 
-                if "access_token" not in token_data or "refresh_token" not in token_data:
-                    err_msg = "Authentication failed: Missing tokens in response"
-                    raise AuthError(err_msg)
-
-                self._access_token = token_data["access_token"]
-                self._refresh_token = token_data["refresh_token"]
-                expires_in = token_data.get("expires_in")
-                if expires_in:
-                    self._token_expires_at = time.time() + int(expires_in)
-                    _LOGGER.debug("Token expires at: %s", self._token_expires_at)
-                else:
-                    self._token_expires_at = None
-                    _LOGGER.warning("No 'expires_in' found in token response.")
-                _LOGGER.info("Authentication successful. Access token obtained.")
-                await self._notify_token_change()
-
-        except aiohttp.ClientError as req_err:
-            _LOGGER.exception("Request error during authentication")
-            err_msg = f"Authentication failed: Request error - {req_err}"
-            raise AuthError(err_msg) from req_err
-        except TimeoutError as timeout_err:
-            _LOGGER.exception("Timeout during authentication request")
-            err_msg = "Authentication failed: Request timed out"
-            raise AuthError(err_msg) from timeout_err
-        except Exception as e:
-            _LOGGER.exception("Unexpected error during authentication")
-            err_msg = f"Authentication failed: Unexpected error - {e}"
-            raise AuthError(err_msg) from e
-
-    async def _refresh_access_token(self) -> None:
-        """Refresh the access token using the stored refresh token.
-
-        This method makes a POST request to the token endpoint with the
-        'refresh_token' grant type. It updates the internal access token,
-        refresh token (if provided in the response), and expiration time.
-
-        Raises:
-            AuthError: If no refresh token is available, if the refresh attempt
-                       fails due to an invalid grant or request, network errors,
-                       timeouts, or unexpected issues.
-            ApiError: If the API returns a non-success status code other than
-                      common refresh failures handled by AuthError.
-
+        A refresh token the cloud rejects is forgotten. Any other failure keeps
+        it, since it may still work once the cloud is back.
         """
-        if not self._refresh_token:
-            err_msg = "Cannot refresh token: No refresh token available."
-            raise AuthError(err_msg)
-
-        url = BASE_URL + TOKEN_ENDPOINT
-        payload = {
-            "grant_type": "refresh_token",
-            "refresh_token": self._refresh_token,
-            "client_id": self._client_id,
-            "client_secret": self._client_secret,
-        }
-        headers = {"Content-Type": "application/x-www-form-urlencoded"}
-        session = await self._get_session()
-
+        _LOGGER.info("Refreshing access token...")
         try:
-            _LOGGER.info("Refreshing access token...")
+            token = await self._request_tokens({"grant_type": "refresh_token", "refresh_token": self._refresh_token})
+        except ApiError as err:
+            if err.status_code in (400, 401):
+                self._access_token = None
+                self._refresh_token = None
+                self._token_expires_at = None
+            raise
+        _LOGGER.info("Access token refreshed successfully.")
+        return token
+
+    async def _request_tokens(self, grant: dict[str, Any]) -> str:
+        """Request tokens with the given grant, store them, return the access token."""
+        session = await self._get_session()
+        try:
             async with session.post(
-                url,
-                data=payload,
-                headers=headers,
-                timeout=10,
+                BASE_URL + TOKEN_ENDPOINT,
+                data={**grant, "client_id": self._client_id, "client_secret": self._client_secret},
+                timeout=aiohttp.ClientTimeout(total=10),
             ) as response:
                 if response.status >= 400:
-                    error_text = await response.text()
-                    _LOGGER.error(
-                        "HTTP error %s during token refresh: %s",
-                        response.status,
-                        error_text,
-                    )
-                    try:
-                        error_data = await response.json()
-
-                        # Only clear tokens for actual auth-related failures
-                        if response.status == 400 and error_data.get("error") in [
-                            "invalid_grant",
-                            "invalid_request",
-                        ]:
-                            # Clear tokens on persistent refresh failure (like invalid grant)
-                            self._access_token = None
-                            self._refresh_token = None
-                            self._token_expires_at = None
-                            err_msg = f"Token refresh failed: {error_data.get('error')}"
-                            raise AuthError(err_msg)
-
-                        # For server errors (500) or other errors, keep refresh token
-                        if response.status >= 500:
-                            # Server error - don't clear refresh token, raise AuthError to trigger fallback
-                            _LOGGER.warning(
-                                "Server error during token refresh (code %s), keeping refresh token for retry",
-                                error_data.get("error", {}).get("code", "unknown"),
-                            )
-                            err_msg = f"Server error during token refresh: {error_data.get('error', error_text)}"
-                            raise AuthError(err_msg)
-
-                        # Other 4xx client errors - keep refresh token but raise ApiError
-                        _LOGGER.warning(
-                            "Client error during token refresh (%s), keeping refresh token", response.status
-                        )
-                        raise ApiError(
-                            response.status,
-                            error_data.get("error", error_text),
-                        )
-                    except (aiohttp.ContentTypeError, ValueError) as parse_err:
-                        # Can't parse JSON response - treat as server error if 5xx, auth error if 4xx
-                        if response.status >= 500:
-                            err_msg = f"Server error during token refresh: HTTP {response.status} - {error_text}"
-                            raise AuthError(err_msg) from parse_err
-                        elif response.status == 400 or response.status == 401:
-                            # Likely auth failure if we can't parse 400/401 response
-                            self._access_token = None
-                            self._refresh_token = None
-                            self._token_expires_at = None
-                            err_msg = f"Token refresh failed: HTTP {response.status} - {error_text}"
-                            raise AuthError(err_msg) from parse_err
-                        else:
-                            # Other client errors - keep refresh token
-                            err_msg = f"Token refresh failed: HTTP {response.status} - {error_text}"
-                            raise AuthError(err_msg) from parse_err
-
+                    raise await api_error_from(response)
                 token_data = await response.json()
-                _LOGGER.debug(
-                    "Token refresh response received (expires_in=%s, token_type=%s)",
-                    token_data.get("expires_in"),
-                    token_data.get("token_type"),
-                )
+        except TimeoutError as err:
+            raise ApiError(408, "Token request timed out") from err
+        except (aiohttp.ClientError, ValueError) as err:
+            raise ApiError(0, f"Token request failed: {err}") from err
+        if not isinstance(token_data, dict):
+            raise ApiError(0, f"Unexpected token response: {type(token_data).__name__}")
 
-                if "access_token" not in token_data:
-                    self._access_token = None
-                    self._refresh_token = None
-                    self._token_expires_at = None
-                    err_msg = "Token refresh failed: Missing access token in response"
-                    raise AuthError(err_msg)
+        _LOGGER.debug(
+            "Token response received (expires_in=%s, token_type=%s)",
+            token_data.get("expires_in"),
+            token_data.get("token_type"),
+        )
+        access_token = token_data.get("access_token")
+        refresh_token = token_data.get("refresh_token", self._refresh_token)
+        if not access_token or not refresh_token:
+            raise ApiError(0, "Missing tokens in the token response")
 
-                self._access_token = token_data["access_token"]
-                self._refresh_token = token_data.get(
-                    "refresh_token",
-                    self._refresh_token,
-                )
-                expires_in = token_data.get("expires_in")
-                if expires_in:
-                    self._token_expires_at = time.time() + int(expires_in)
-                    _LOGGER.debug(
-                        "Refreshed token expires at: %s",
-                        self._token_expires_at,
-                    )
-                else:
-                    self._token_expires_at = None
-                    _LOGGER.warning("No 'expires_in' found in token refresh response.")
-                _LOGGER.info("Access token refreshed successfully.")
-                await self._notify_token_change()
+        expires_in = token_data.get("expires_in")
+        if not expires_in:
+            _LOGGER.warning("No 'expires_in' found in token response.")
+        self._access_token = access_token
+        self._refresh_token = refresh_token
+        # A shorter life would count as over at once, and renew the token without end.
+        self._token_expires_at = time.time() + max(int(expires_in or 0), _MIN_TOKEN_LIFETIME)
+        return access_token
 
-        except aiohttp.ClientError as req_err:
-            _LOGGER.exception("Request error during token refresh")
-            # Don't clear tokens on temporary network errors
-            err_msg = f"Token refresh failed: Request error - {req_err}"
-            raise AuthError(err_msg) from req_err
-        except TimeoutError as timeout_err:
-            _LOGGER.exception("Timeout during token refresh request")
-            err_msg = "Token refresh failed: Request timed out"
-            raise AuthError(err_msg) from timeout_err
-        except Exception as e:
-            _LOGGER.exception("Unexpected error during token refresh")
-            # Don't clear tokens on unknown errors
-            err_msg = f"Token refresh failed: Unexpected error - {e}"
-            raise AuthError(err_msg) from e
+
+async def api_error_from(response: aiohttp.ClientResponse) -> ApiError:
+    """Return the `ApiError` for an HTTP error response, with the cloud's message."""
+    text = await response.text(errors="replace")
+    try:
+        error = json.loads(text).get("error")
+    except (ValueError, AttributeError):
+        error = None  # not JSON, or not an object
+    if isinstance(error, dict):
+        error = error.get("message")
+    return ApiError(response.status, str(error or text))

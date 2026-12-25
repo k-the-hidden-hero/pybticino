@@ -181,7 +181,7 @@ The complete call flow as observed in the app:
 
 1. User taps "View Camera" in the app
 2. App transitions to `INITIALIZING_OPERATOR`
-3. App fetches TURN servers from `/turn` endpoint
+3. App fetches TURN servers from `app-turn.netatmo.net/api/getcredentials`
 4. App creates `JavaAudioDeviceModule` (48kHz, mono, echo/noise processing)
 5. App creates `PeerConnectionFactory`
 6. App creates `PeerConnection` with ICE servers and configuration

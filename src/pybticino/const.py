@@ -1,10 +1,6 @@
 """Constants for pybticino."""
 
 import base64
-import binascii  # Import for specific exception handling
-import logging
-
-_LOGGER = logging.getLogger(__name__)
 
 # Base URL for the Netatmo API
 BASE_URL = "https://app.netatmo.net"
@@ -19,22 +15,12 @@ _ENCODED_CLIENT_SECRET = "OGFiNTg0ZDYyY2EyYTc3ZTM3Y2NjNmIyYzdlNGYyOWU="  # nosec
 
 def get_client_id() -> str:
     """Return the Base64 decoded client ID."""
-    try:
-        # Ensure correct padding if needed, though standard encoding usually handles it
-        return base64.b64decode(_ENCODED_CLIENT_ID).decode("utf-8")
-    except (binascii.Error, UnicodeDecodeError):
-        # Log error or raise a specific exception if decoding fails
-        _LOGGER.exception("Error decoding client ID")
-        return ""
+    return base64.b64decode(_ENCODED_CLIENT_ID).decode()
 
 
 def get_client_secret() -> str:
     """Return the Base64 decoded client secret."""
-    try:
-        return base64.b64decode(_ENCODED_CLIENT_SECRET).decode("utf-8")
-    except (binascii.Error, UnicodeDecodeError):
-        _LOGGER.exception("Error decoding client secret")
-        return ""
+    return base64.b64decode(_ENCODED_CLIENT_SECRET).decode()
 
 
 # Default scope (from logs)
@@ -72,13 +58,9 @@ GETCONFIGS_ENDPOINT = "/syncapi/v1/getconfigs"
 SETCONFIGS_ENDPOINT = "/syncapi/v1/setconfigs"
 GETEVENTS_ENDPOINT = "/api/getevents"  # Note: Log shows /%2Fapi%2Fgetevents, using decoded path
 ADD_PUSH_CONTEXT_ENDPOINT = "/api/addpushcontext"
-MODIFY_USER_ENDPOINT = "/api/modifyuser"
-GET_HOME_USERS_ENDPOINT = "/api/gethomeusers"
-UPDATE_SESSION_ENDPOINT = "/api/updatesession"
 
 # Other hosts / WS URLs
 PUSH_WS_URL = "wss://app-ws.netatmo.net/ws/"  # For push notifications (app_camera)
 RTC_WS_URL = "wss://app-ws.netatmo.net/appws/"  # For WebRTC signaling (app_security)
 TURN_BASE_URL = "https://app-turn.netatmo.net"
 TURN_ENDPOINT = "/api/getcredentials"
-NEWS_HOST = "api-news.netatmo.net"

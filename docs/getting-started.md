@@ -28,22 +28,35 @@ async def main():
         # Get recent events
         events = await account.async_get_events(home_id, size=5)
 
-        # Control a door lock
         for module in home.modules:
-            if module.type == "BNDL":
-                await account.async_set_module_state(
-                    home_id=home_id,
-                    module_id=module.id,
-                    bridge_id=module.bridge,
-                    state={"lock": False},
-                    timezone="Europe/Rome",
-                )
-                break
+            print(f"  {module.name}: {module.type} {module.id}")
 
     await auth.close_session()
 
 asyncio.run(main())
 ```
+
+## Opening a door
+
+!!! danger "This opens a real door"
+    The command takes effect at once, wherever you run it from. Write the id of
+    the lock by hand: the example above prints it, on a module of type `BNDL`.
+
+```python
+async def open_door(account, home_id, lock_id):
+    home = account.homes[home_id]
+    lock = next(module for module in home.modules if module.id == lock_id)
+    await account.async_set_module_state(
+        home_id=home_id,
+        module_id=lock.id,
+        bridge_id=lock.bridge,
+        state={"lock": False},
+        timezone=home.raw_data.get("timezone"),
+    )
+```
+
+The call raises `ApiError` when the cloud refuses the command, also when the
+HTTP request itself succeeded. When it returns, the cloud has accepted it.
 
 ## WebSocket (real-time events)
 
@@ -80,7 +93,7 @@ asyncio.run(main())
 Save and restore tokens to avoid re-authenticating on every startup:
 
 ```python
-def on_token_change(token_data):
+async def on_token_change(token_data):
     # Save to file, database, etc.
     save_tokens(token_data)
 

@@ -90,12 +90,9 @@ async def main() -> None:
             sys.exit(1)
 
         home_timezone = home_obj.raw_data.get("timezone")  # Access raw_data for now
-        bridge_id = None
         module_details: Module | None = None  # Use Module model
 
         for module in home_obj.modules:
-            if module.type == "BNC1":  # Assuming BNC1 is the bridge
-                bridge_id = module.id
             if module.id == MODULE_ID_TO_UNLOCK:
                 module_details = module
 
@@ -119,9 +116,11 @@ async def main() -> None:
             logging.warning(
                 "Could not determine timezone for the home. Proceeding without it, but this might fail.",
             )
+        # A home can have several bridges: use the one this lock belongs to.
+        bridge_id = module_details.bridge
         if not bridge_id:
             logging.error(
-                "Could not determine bridge ID (BNC1) for the home. Cannot send command to bridged module.",
+                "The cloud does not say which bridge this lock belongs to. Cannot send the command.",
             )
             sys.exit(1)
 
@@ -141,7 +140,8 @@ async def main() -> None:
             timezone=home_timezone,
             bridge_id=bridge_id,
         )
-        logging.info("Set state command sent. Result: %s", result)
+        # A refused command raises ApiError, so here the cloud has accepted it.
+        logging.info("Set state command accepted. Result: %s", result)
         logging.info(
             "Door lock %s should be unlocked (it might re-lock automatically).",
             MODULE_ID_TO_UNLOCK,

@@ -6,41 +6,13 @@ on:
       - "v*"
 
 jobs:
-  # ---- Quality gates (same checks as CI) ----
-  lint:
-    name: Ruff lint & format
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/ruff-action@v3
-        with:
-          args: "check"
-      - uses: astral-sh/ruff-action@v3
-        with:
-          args: "format --check"
-
-  tests:
-    name: Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-      - name: Install package and test dependencies
-        run: |
-          pip install --upgrade pip
-          pip install -e ".[test]"
-      - name: Run tests
-        run: pytest tests/ -v --tb=short
+  checks:
+    uses: ./.github/workflows/ci.yaml
 
   # ---- Build ----
   build:
     name: Build package
-    needs: [lint, tests]
+    needs: [checks]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -67,7 +39,8 @@ jobs:
   # ---- GitHub Release ----
   github-release:
     name: Create GitHub Release
-    needs: [build]
+    # A release nobody can install helps nobody: PyPI comes first.
+    needs: [publish-pypi]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -85,10 +58,13 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/* \
-            --title "Release ${{ github.ref_name }}" \
-            --generate-notes
+          case "$TAG" in *rc*) prerelease=true ;; *) prerelease=false ;; esac
+          gh release create "$TAG" dist/* \
+            --title "Release $TAG" \
+            --generate-notes \
+            --prerelease="$prerelease"
 
   # ---- Publish to PyPI ----
   publish-pypi:

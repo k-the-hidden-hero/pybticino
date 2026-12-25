@@ -93,13 +93,10 @@ async def main() -> None:
         # Extract timezone and module names/bridge from the processed Home object
         # Note: timezone might not be directly on Home model yet, access raw_data if needed
         home_timezone = selected_home_obj.raw_data.get("timezone")
-        bridge_id = None
-        module_names = {}
-        for module in selected_home_obj.modules:
-            module_names[module.id] = module.name
-            if module.type == "BNC1":  # Assuming BNC1 is the bridge
-                bridge_id = module.id
-                logging.debug("Found bridge module: ID=%s", bridge_id)
+        module_names = {module.id: module.name for module in selected_home_obj.modules}
+        # The modules name their bridge, whatever its model is.
+        bridge_id = next((module.bridge for module in selected_home_obj.modules if module.bridge), None)
+        logging.debug("Found bridge module: ID=%s", bridge_id)
 
         logging.debug("Extracted module names: %s", module_names)
         logging.debug("Extracted home timezone: %s", home_timezone)

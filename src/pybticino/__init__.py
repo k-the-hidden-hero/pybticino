@@ -1,19 +1,16 @@
 """Python library for interacting with the BTicino/Netatmo API."""
 
-# Import main classes for easier access
+from importlib.metadata import version
+
 from .account import AsyncAccount
 from .auth import AuthHandler
-
-# Import exceptions for easier handling
 from .exceptions import ApiError, AuthError, PyBticinoException
-from .models import Event, Home, Module  # Expose models
-from .signaling import SignalingClient
+from .models import Event, Home, Module
+from .signaling import SessionHandler, SignalingClient
 from .websocket import WebsocketClient
 
-# Define package version (consider using importlib.metadata in the future)
-__version__ = "0.1.0"  # Update version to reflect refactoring
+__version__ = version("pybticino")
 
-# Define what gets imported with 'from pybticino import *'
 __all__ = [
     "ApiError",
     "AsyncAccount",
@@ -23,6 +20,7 @@ __all__ = [
     "Home",
     "Module",
     "PyBticinoException",
+    "SessionHandler",
     "SignalingClient",
     "WebsocketClient",
     "__version__",

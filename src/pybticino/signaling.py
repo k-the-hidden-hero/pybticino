@@ -19,31 +19,45 @@ Browser compatibility note:
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import itertools
 import json
 import logging
-import ssl
 import time
 from typing import Any
 
 import websockets
 from websockets.protocol import State
 
+from ._connection import open_websocket, refusal, subscribe
 from .auth import AuthHandler
 from .const import RTC_WS_URL
-from .exceptions import PyBticinoException
+from .exceptions import ApiError, AuthError, PyBticinoException
 
 _LOGGER = logging.getLogger(__name__)
 
 # How long to wait for the ack of an answer. The official app registers a 10 s
 # pending ack for every outgoing signaling message, whatever its type.
 ANSWER_ACK_TIMEOUT = 10
+OFFER_ACK_TIMEOUT = 30
 
 # Type aliases for callbacks
 OnAnswerCallback = Callable[[str, str], Awaitable[None]]  # (session_id, sdp)
 OnCandidateCallback = Callable[[str, dict], Awaitable[None]]  # (session_id, ice_candidate)
 OnEventCallback = Callable[[str, str, dict], Awaitable[None]]  # (session_id, event_type, data)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionHandler:
+    """Who receives the messages of one session.
+
+    One client carries every session of the account. A handler given with an
+    offer or an answer gets the messages of that session and of no other.
+    """
+
+    on_answer: OnAnswerCallback | None = None
+    on_candidate: OnCandidateCallback | None = None
+    on_event: OnEventCallback | None = None
 
 
 @dataclass(slots=True)
@@ -53,6 +67,21 @@ class _Session:
     tag_id: str | None
     correlation_id: str | None
     device_id: str | None
+    handler: SessionHandler | None = field(default=None, kw_only=True)
+    ended: bool = field(default=False, kw_only=True)
+
+
+def _subscribe_message(access_token: str) -> str:
+    """Return the message that subscribes a connection to the signaling."""
+    return json.dumps(
+        {
+            "action": "subscribe",
+            "access_token": access_token,
+            "app_type": "app_security",
+            "version": "1.0",
+            "platform": "android",
+        }
+    )
 
 
 class SignalingClient:
@@ -81,6 +110,9 @@ class SignalingClient:
             on_event: Async callback for other signaling events (rescind, terminate).
                       Called with (session_id, event_type, full_data).
 
+        The callbacks get the messages of every session that has no handler of
+        its own (see `send_offer` and `send_answer`).
+
         """
         self._auth_handler = auth_handler
         self._on_answer = on_answer
@@ -97,8 +129,10 @@ class SignalingClient:
 
         # Pending ack futures: correlation_id -> Future[dict]
         self._pending_acks: dict[str, asyncio.Future] = {}
-        # Bridge each pending offer was sent to: correlation_id -> device_id
-        self._pending_offer_devices: dict[str, str] = {}
+        # The session each offer without an ack asked for, on its correlation
+        # id. An offer nobody waits for any more stays here, so that a late ack
+        # can still be told to close the session it opened.
+        self._offered_sessions: dict[str, _Session] = {}
         # Serialized resubscribe state so callers wait for the subscribe ack (correlation_id 0)
         self._resubscribe_lock = asyncio.Lock()
         self._pending_subscribe_ack: asyncio.Future[dict[str, Any]] | None = None
@@ -142,31 +176,21 @@ class SignalingClient:
 
             _LOGGER.info("Connecting to signaling WS: %s", RTC_WS_URL)
             try:
-                loop = asyncio.get_running_loop()
-                ssl_context = await loop.run_in_executor(None, ssl.create_default_context)
-
-                self._websocket = await websockets.connect(
-                    RTC_WS_URL,
-                    ssl=ssl_context,
-                    open_timeout=30,
-                    close_timeout=10,
-                    ping_interval=None,
-                    ping_timeout=None,
-                )
-
+                self._websocket = await open_websocket(RTC_WS_URL)
                 await self._subscribe()
                 self._listener_task = asyncio.create_task(self._listen())
                 self._is_connected = True
                 _LOGGER.info("Signaling client connected and subscribed")
 
-            except Exception as e:
-                _LOGGER.exception("Failed to connect signaling WS")
+            except BaseException as e:
                 self._is_connected = False
                 if self._websocket and self._websocket.state != State.CLOSED:
                     with suppress(websockets.exceptions.WebSocketException):
                         await self._websocket.close()
                 self._websocket = None
                 self._listener_task = None
+                if isinstance(e, AuthError | ApiError) or not isinstance(e, Exception):
+                    raise  # typed errors as they are, and cancellation
                 err_msg = f"Signaling connection failed: {e}"
                 raise PyBticinoException(err_msg) from e
 
@@ -179,13 +203,7 @@ class SignalingClient:
             _LOGGER.info("Disconnecting signaling client")
             self._is_connected = False
 
-            # Cancel pending acks
-            for fut in self._pending_acks.values():
-                if not fut.done():
-                    fut.cancel()
-            self._pending_acks.clear()
-            self._pending_offer_devices.clear()
-            self._fail_pending_subscribe_ack("Signaling disconnected before resubscribe ack")
+            self._fail_pending("Signaling disconnected before the ack")
 
             # Cancel listener
             if self._listener_task and not self._listener_task.done():
@@ -209,54 +227,49 @@ class SignalingClient:
             self._correlation_id = None
             self._device_id = None
 
-            self._fail_pending_answers("Signaling disconnected before the answer was acked")
-
             _LOGGER.info("Signaling client disconnected")
 
-    def _fail_pending_answers(self, reason: str) -> None:
-        """Fail every answer still waiting for its ack.
+    def _fail_pending(self, reason: str) -> None:
+        """Fail every message still waiting for its ack.
 
-        No ack can arrive on a closed socket. Without this, an answer sent just
+        No ack can arrive on a closed socket. Without this, an offer sent just
         before the socket goes away waits out its whole timeout.
         """
-        for pending in (self._pending_answer_acks, self._pending_player_acks):
+        for pending in (self._pending_acks, self._pending_answer_acks, self._pending_player_acks):
             for fut in pending.values():
                 if not fut.done():
                     fut.set_exception(PyBticinoException(reason))
             pending.clear()
+        self._offered_sessions.clear()
+
+        subscribe_ack = self._pending_subscribe_ack
+        self._pending_subscribe_ack = None
+        if subscribe_ack is not None and not subscribe_ack.done():
+            subscribe_ack.set_exception(PyBticinoException(reason))
 
     async def _subscribe(self) -> None:
         """Subscribe to the signaling WS with app_security."""
         if not self._websocket:
             raise PyBticinoException("Signaling WS not connected")
+        await subscribe(self._auth_handler, self._exchange_subscribe)
 
-        access_token = await self._auth_handler.get_access_token()
-        subscribe_msg = {
-            "action": "subscribe",
-            "access_token": access_token,
-            "app_type": "app_security",
-            "version": "1.0",
-            "platform": "android",
-        }
-        _LOGGER.debug("Signaling subscribe: %s", {**subscribe_msg, "access_token": "***"})
-        await self._websocket.send(json.dumps(subscribe_msg))
-
-        response_raw = await asyncio.wait_for(self._websocket.recv(), timeout=30)
-        response = json.loads(response_raw)
+    async def _exchange_subscribe(self, access_token: str) -> dict[str, Any]:
+        """Send a subscription and return the response, before the listener starts."""
+        assert self._websocket is not None  # noqa: S101  # _subscribe checked
+        await self._websocket.send(_subscribe_message(access_token))
+        response = json.loads(await asyncio.wait_for(self._websocket.recv(), timeout=30))
         _LOGGER.debug("Signaling subscribe response: %s", response)
-
-        if response.get("status") != "ok":
-            err_msg = f"Signaling subscription failed: {response}"
-            raise PyBticinoException(err_msg)
+        return response
 
     async def _listen(self) -> None:
         """Listen for incoming signaling messages."""
-        if not self._websocket:
+        ws = self._websocket
+        if not ws:
             return
 
         _LOGGER.debug("Signaling listener started")
         try:
-            async for message_raw in self._websocket:
+            async for message_raw in ws:
                 try:
                     message = json.loads(message_raw)
                     _LOGGER.debug("Signaling received: %s", message)
@@ -274,18 +287,12 @@ class SignalingClient:
             _LOGGER.debug("Signaling listener cancelled")
             raise
         finally:
-            self._is_connected = False
-            self._fail_pending_subscribe_ack("Signaling connection closed before resubscribe ack")
             # Also when the server closes the socket, not only on disconnect().
-            self._fail_pending_answers("Signaling socket closed before the answer was acked")
+            # Not when a new connection has already taken this one's place.
+            if self._websocket is ws:
+                self._is_connected = False
+                self._fail_pending("Signaling socket closed before the ack")
             _LOGGER.info("Signaling listener stopped")
-
-    def _fail_pending_subscribe_ack(self, reason: str) -> None:
-        """Fail an in-flight resubscribe ack future when the socket closes."""
-        fut = self._pending_subscribe_ack
-        self._pending_subscribe_ack = None
-        if fut is not None and not fut.done():
-            fut.set_exception(PyBticinoException(reason))
 
     async def _handle_message(self, message: dict[str, Any]) -> None:
         """Route incoming signaling messages to appropriate handlers."""
@@ -298,21 +305,27 @@ class SignalingClient:
 
         data = message.get("data", {})
         msg_type = data.get("type", "")
-        session_id = message.get("session_id", self._session_id)
+        session_id = message.get("session_id") or self._session_id or ""
+        session = self._sessions.get(session_id)
+        handler = (session and session.handler) or SessionHandler(self._on_answer, self._on_candidate, self._on_event)
 
         if msg_type == "answer":
             sdp = data.get("session_description", {}).get("sdp", "")
-            if self._on_answer and sdp:
-                await self._on_answer(session_id, sdp)
+            if handler.on_answer and sdp:
+                await handler.on_answer(session_id, sdp)
 
         elif msg_type == "candidate":
             ice = data.get("ice_candidate", {})
-            if self._on_candidate and ice:
-                await self._on_candidate(session_id, ice)
+            if handler.on_candidate and ice:
+                await handler.on_candidate(session_id, ice)
 
         elif msg_type in ("rescind", "terminate"):
-            if self._on_event:
-                await self._on_event(session_id, msg_type, message)
+            self.mark_session_ended(session_id)
+            if handler.on_event:
+                await handler.on_event(session_id, msg_type, message)
+
+        elif message.get("error"):
+            _LOGGER.warning("The cloud reported an error: %s", message)
 
         else:
             _LOGGER.debug("Unhandled signaling message type: %s", msg_type)
@@ -327,7 +340,17 @@ class SignalingClient:
         """
         session_id = message.get("session_id")
         tag_id = message.get("tag_id")
+        corr = message.get("correlation_id")
         _LOGGER.debug("Received ack: session_id=%s, tag_id=%s", session_id, tag_id)
+
+        if str(corr) not in self._pending_acks and (late := self._offered_sessions.pop(str(corr), None)):
+            # Whoever made this offer has given up. The session it opened holds
+            # one of the device's few peer slots until it is closed.
+            if session_id:
+                late.tag_id = tag_id
+                self._add_session(session_id, late)
+                await self.send_terminate(session_id)
+            return
 
         # Only update session state if the ack carries real values
         if session_id is not None:
@@ -335,7 +358,6 @@ class SignalingClient:
         if tag_id is not None:
             self._tag_id = tag_id
 
-        corr = message.get("correlation_id")
         if (
             self._pending_subscribe_ack is not None
             and not self._pending_subscribe_ack.done()
@@ -361,14 +383,37 @@ class SignalingClient:
         corr_id = self._match_pending_offer(message)
         if corr_id is None:
             # A subscribe, candidate or terminate ack: no offer is waiting on it.
+            if message.get("error"):
+                _LOGGER.warning("The cloud refused a message: %s", message)
             return
 
         fut = self._pending_acks.pop(corr_id)
-        device_id = self._pending_offer_devices.pop(corr_id, None)
-        if session_id:
-            self._sessions[session_id] = _Session(tag_id=tag_id, correlation_id=corr_id, device_id=device_id)
+        session = self._offered_sessions.pop(corr_id, None) or _Session(None, corr_id, None)
+        if session_id and not message.get("error"):
+            session.tag_id = tag_id
+            self._add_session(session_id, session)
         if not fut.done():
             fut.set_result(message)
+
+    def _add_session(self, session_id: str, session: _Session) -> None:
+        """Remember a session, and forget the ones that have ended meanwhile.
+
+        A session the device ended is kept until then, because a caller may
+        still send its own terminate for it.
+        """
+        self._sessions = {sid: known for sid, known in self._sessions.items() if not known.ended}
+        self._sessions[session_id] = session
+        self._unmuted_sessions &= self._sessions.keys()
+
+    def mark_session_ended(self, session_id: str) -> None:
+        """Let the client forget a session that is over.
+
+        The client does this by itself when the end arrives on the signaling
+        socket. The end of an incoming call arrives as a push instead, so
+        whoever called `set_session_from_push` for it reports its end here.
+        """
+        if session := self._sessions.get(session_id):
+            session.ended = True
 
     def _match_pending_answer(self, ack: dict[str, Any]) -> str | None:
         """Return the correlation id of the pending answer this ack answers.
@@ -426,45 +471,52 @@ class SignalingClient:
         current WebSocket connection and waits for the server's subscribe ack
         (correlation_id 0) before returning, keeping existing sessions intact
         while avoiding a race where a subsequent offer/answer reaches the
-        server before the token refresh is processed.
+        server before the token refresh is processed. If the cloud refuses the
+        token although it had not expired, it is renewed once.
+
+        A connection on which no ack arrives is dead. It is dropped, so that
+        `ensure_connected` opens a new one; the sessions are kept.
 
         Args:
             timeout: Maximum seconds to wait for the subscribe ack.
 
         Raises:
-            PyBticinoException: If not connected, if the ack reports an error,
-                if the connection closes, or if waiting times out.
+            AuthError: If the cloud rejects the username and password.
+            ApiError: If a token cannot be obtained, or if the cloud refuses it.
+            PyBticinoException: If not connected, if the ack reports another
+                error, if the connection closes, or if waiting times out.
 
         """
         async with self._resubscribe_lock:
             if not self._websocket or not self._is_connected:
                 raise PyBticinoException("Cannot resubscribe: no active signaling connection")
 
-            access_token = await self._auth_handler.get_access_token()
-            subscribe_msg = {
-                "action": "subscribe",
-                "access_token": access_token,
-                "app_type": "app_security",
-                "version": "1.0",
-                "platform": "android",
-            }
-            loop = asyncio.get_running_loop()
-            ack_future: asyncio.Future[dict[str, Any]] = loop.create_future()
-            self._pending_subscribe_ack = ack_future
-            _LOGGER.info("Re-subscribing signaling with fresh token")
-            try:
-                await self._websocket.send(json.dumps(subscribe_msg))
-                ack = await asyncio.wait_for(ack_future, timeout=timeout)
-            except TimeoutError as e:
-                err_msg = "Timeout waiting for signaling resubscribe ack"
-                raise PyBticinoException(err_msg) from e
-            finally:
-                if self._pending_subscribe_ack is ack_future:
-                    self._pending_subscribe_ack = None
+            _LOGGER.info("Re-subscribing signaling")
 
-            if ack.get("status") != "ok":
-                err_msg = f"Signaling resubscription failed: {ack}"
-                raise PyBticinoException(err_msg)
+            async def exchange(access_token: str) -> dict[str, Any]:
+                return await self._exchange_resubscribe(access_token, timeout)
+
+            await subscribe(self._auth_handler, exchange)
+
+    async def _exchange_resubscribe(self, access_token: str, timeout: float) -> dict[str, Any]:
+        """Send a subscription while the listener runs, and return its ack."""
+        ws = self._websocket
+        if not ws or not self._is_connected:
+            raise PyBticinoException("Cannot resubscribe: no active signaling connection")
+        ack_future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending_subscribe_ack = ack_future
+        try:
+            await ws.send(_subscribe_message(access_token))
+            return await asyncio.wait_for(ack_future, timeout=timeout)
+        except TimeoutError as e:
+            # Not a polite close: the other end would have to answer that too.
+            self._is_connected = False
+            ws.transport.abort()
+            err_msg = "Timeout waiting for signaling resubscribe ack"
+            raise PyBticinoException(err_msg) from e
+        finally:
+            if self._pending_subscribe_ack is ack_future:
+                self._pending_subscribe_ack = None
 
     async def ensure_connected(self) -> None:
         """Ensure the signaling WS is connected, reconnecting if needed."""
@@ -480,6 +532,8 @@ class SignalingClient:
         device_id: str,
         sdp: str,
         module_id: str | None = None,
+        *,
+        handler: SessionHandler | None = None,
     ) -> str:
         """Send an SDP offer to initiate a call.
 
@@ -487,12 +541,19 @@ class SignalingClient:
             device_id: The bridge MAC address.
             sdp: The SDP offer string from the local PeerConnection.
             module_id: Optional module ID (external unit) to call.
+            handler: Who receives the messages of the session this offer
+                opens. The first of them can arrive before this method
+                returns. Without one, they go to the client's own callbacks.
 
         Returns:
             The session_id assigned by the server.
 
         Raises:
-            PyBticinoException: If the offer fails or times out.
+            ApiError: If the cloud refuses the offer because of its token.
+            PyBticinoException: If the cloud refuses the offer for another
+                reason, the ack does not arrive in time or the socket closes
+                first. If the caller gives up and the ack arrives later, the
+                client closes the session it opened.
 
         """
         correlation_id = str(next(self._correlation_ids))
@@ -517,24 +578,21 @@ class SignalingClient:
         loop = asyncio.get_running_loop()
         ack_future: asyncio.Future[dict] = loop.create_future()
         self._pending_acks[correlation_id] = ack_future
-        self._pending_offer_devices[correlation_id] = device_id
-
-        await self._send(message)
+        session = _Session(tag_id=None, correlation_id=correlation_id, device_id=device_id, handler=handler)
+        self._offered_sessions[correlation_id] = session
 
         try:
-            ack = await asyncio.wait_for(ack_future, timeout=30)
+            await self._send(message)
+            ack = await asyncio.wait_for(ack_future, timeout=OFFER_ACK_TIMEOUT)
         except TimeoutError as e:
-            self._pending_acks.pop(correlation_id, None)
-            self._pending_offer_devices.pop(correlation_id, None)
             err_msg = "Timeout waiting for offer ack"
             raise PyBticinoException(err_msg) from e
+        finally:
+            self._pending_acks.pop(correlation_id, None)
 
-        session_id = ack.get("session_id", "")
-        if session_id:
-            self._sessions.setdefault(
-                session_id,
-                _Session(tag_id=ack.get("tag_id"), correlation_id=correlation_id, device_id=device_id),
-            )
+        session_id = ack.get("session_id")
+        if ack.get("error") or not session_id:
+            raise refusal(ack, "Offer")
         _LOGGER.info("Offer sent, session_id=%s", session_id)
         return session_id
 
@@ -545,6 +603,7 @@ class SignalingClient:
         *,
         wait_for_ack: bool = True,
         timeout: float = ANSWER_ACK_TIMEOUT,
+        handler: SessionHandler | None = None,
     ) -> dict[str, Any] | None:
         """Send an SDP answer (for incoming calls) and wait for its ack.
 
@@ -563,16 +622,19 @@ class SignalingClient:
             session_id: The session to answer. Defaults to the most recent one.
             wait_for_ack: Whether to wait for the ack before returning.
             timeout: How long to wait for it, in seconds.
+            handler: Who receives the messages of this session from now on.
+                Without one, they go to the client's own callbacks.
 
         Returns:
             The ack, or ``None`` when not waiting for it. A refused answer is
             returned rather than raised: the ack carries the reason, and only
             the caller can act on it. A stale OAuth token, for instance, acks
-            with ``{"code": 2, "message": "Invalid access_token"}``. To recover,
-            call `resubscribe`, which renews the token on the same socket and
-            keeps the sessions, and answer again. Reconnecting also works, but
-            a disconnect forgets every session, so `set_session_from_push`
-            would have to be called again with the push's fields first.
+            with ``{"code": 2, "message": "Invalid access_token"}``. To avoid
+            that one, call `resubscribe` before answering: it sends the current
+            token again and renews it if the cloud refuses it. Reconnecting
+            also works, but a disconnect forgets every session, so
+            `set_session_from_push` would have to be called again with the
+            push's fields first.
 
         Raises:
             PyBticinoException: If there is no session to answer, an answer to
@@ -607,6 +669,9 @@ class SignalingClient:
             "correlation_id": session.correlation_id,
         }
 
+        if handler is not None:
+            session.handler = handler
+
         ack_future: asyncio.Future[dict] | None = None
         if wait_for_ack and corr_id is not None:
             ack_future = asyncio.get_running_loop().create_future()
@@ -629,7 +694,7 @@ class SignalingClient:
             # A failed send, a timeout or a cancelled caller must not leave the
             # future behind. Only remove our own: a terminate may have failed
             # it and let a later answer register under the same id.
-            if ack_future is not None and self._pending_answer_acks.get(corr_id) is ack_future:
+            if ack_future and corr_id and self._pending_answer_acks.get(corr_id) is ack_future:
                 del self._pending_answer_acks[corr_id]
 
         if ack.get("error"):
@@ -663,12 +728,11 @@ class SignalingClient:
         The one ordering rule is that it must follow the device's own
         ``incoming_call`` status push, which on a BDIY can trail the call offer
         by more than a second; earlier than that the device drops it silently
-        and never reports ``accepted_call``. It does **not** have to wait for
-        media: an ``unmute`` 85 ms after the answer's ack took a call off hold
-        and opened the outdoor microphone, the status push having arrived by
-        then. Waiting until the answering client's media is flowing is merely
-        an easy way to be after that push, and is the point at which the app's
-        own button becomes pressable.
+        and never reports ``accepted_call``. Wait for the answering client's
+        media as well, as the app does: its button becomes pressable only then.
+        A BDIY took a call off hold on an ``unmute`` sent 85 ms after the
+        answer's ack, but a BNC1 hw 200 acked one sent before the media flowed,
+        kept ringing, and reported the call as missed (bticino_intercom#147).
 
         An ``ok`` ack does not prove the call was taken off hold: the cloud
         acks the command, not what the device did with it. On a BNC1, an
@@ -676,8 +740,8 @@ class SignalingClient:
         ``ok`` and dropped all the same; the device never reported
         ``accepted_call`` and the ring ended as ``missed_call``. Since a
         second ``unmute`` is refused, the ordering is the caller's to get
-        right: hold the command until ``incoming_call`` has arrived, and
-        treat ``accepted_call`` as the proof.
+        right: hold the command until ``incoming_call`` has arrived and media
+        flows, and treat ``accepted_call`` as the proof.
 
         Args:
             value: The player command. ``"unmute"`` takes a call off hold.
@@ -843,7 +907,12 @@ class SignalingClient:
             device_id: The bridge MAC (extra_params.device_id).
 
         """
-        self._sessions[session_id] = _Session(tag_id=tag_id, correlation_id=correlation_id, device_id=device_id)
+        known = self._sessions.get(session_id)
+        self._add_session(
+            session_id,
+            # The push arrives in copies, also after the call has been answered.
+            _Session(tag_id, correlation_id, device_id, handler=known.handler if known else None),
+        )
         self._session_id = session_id
         self._tag_id = tag_id
         self._correlation_id = correlation_id

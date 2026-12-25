@@ -2,19 +2,18 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 import inspect
 import json
 import logging
-import ssl
 from typing import Any
 
 import websockets
 from websockets.protocol import State  # Added for state checking
 
+from ._connection import open_websocket, subscribe
 from .auth import AuthHandler
 from .const import DEFAULT_APP_VERSION, DEFAULT_PLATFORM, PUSH_WS_URL
-from .exceptions import AuthError, PyBticinoException
+from .exceptions import ApiError, AuthError, PyBticinoException
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -92,13 +91,15 @@ class WebsocketClient:
 
         This method constructs and sends the JSON payload required to start
         receiving push notifications. It waits for an 'ok' status response.
+        If the cloud refuses the access token, it is renewed once.
 
         Raises:
-            PyBticinoException: If the WebSocket is not connected, if the
-                                subscription payload cannot be sent, if a timeout
+            PyBticinoException: If the WebSocket is not connected, if a timeout
                                 occurs waiting for the response, or if the
                                 server returns a non-ok status.
-            AuthError: If obtaining an access token fails during subscription.
+            AuthError: If the cloud rejects the username and password.
+            ApiError: If a token cannot be obtained, or if the cloud refuses
+                      the renewed one too.
             websockets.exceptions.ConnectionClosed: If the connection closes
                                                     during subscription.
 
@@ -106,58 +107,32 @@ class WebsocketClient:
         if not self._websocket:
             err_msg = "WebSocket connection not established."
             raise PyBticinoException(err_msg)
+        await subscribe(self._auth_handler, self._exchange_subscribe)
+        _LOGGER.info("WebSocket subscription successful.")
 
+    async def _exchange_subscribe(self, access_token: str) -> dict[str, Any]:
+        """Send a subscription and return the response, before the listener starts."""
+        assert self._websocket is not None  # noqa: S101  # _subscribe checked
+        await self._websocket.send(self._subscribe_message(access_token))
         try:
-            # Ensure token is valid before subscribing (using async getter)
-            access_token = await self._auth_handler.get_access_token()  # Added await
-            subscribe_message = {
+            response = json.loads(await asyncio.wait_for(self._websocket.recv(), timeout=30))
+        except TimeoutError as err:
+            err_msg = "Timeout waiting for WebSocket subscription response."
+            raise PyBticinoException(err_msg) from err
+        _LOGGER.debug("Subscription response: %s", response)
+        return response
+
+    def _subscribe_message(self, access_token: str) -> str:
+        """Return the message that subscribes this connection to the pushes."""
+        return json.dumps(
+            {
                 "action": "Subscribe",
                 "access_token": access_token,
                 "app_type": "app_camera",
                 "platform": self._platform,
                 "version": self._app_version,
             }
-            _LOGGER.info("Sending WebSocket subscription message...")
-            _LOGGER.debug(
-                "Subscribe payload: %s",
-                {**subscribe_message, "access_token": "<redacted>"},
-            )
-            await self._websocket.send(json.dumps(subscribe_message))
-
-            # Wait for the confirmation message (simple 'ok' status)
-            response_raw = await asyncio.wait_for(self._websocket.recv(), timeout=30)
-            response = json.loads(response_raw)
-            _LOGGER.debug("Subscription response: %s", response)
-            if response.get("status") == "ok":
-                _LOGGER.info("WebSocket subscription successful.")
-            elif "error" in response:
-                error_info = response["error"]
-                err_code = error_info.get("code", "unknown")
-                err_message = error_info.get("message", "Unknown error")
-                _LOGGER.error(
-                    "WebSocket subscription rejected by server: code=%s, message=%s",
-                    err_code,
-                    err_message,
-                )
-                err_msg = f"WebSocket subscription rejected: [{err_code}] {err_message}"
-                raise PyBticinoException(err_msg)
-            else:
-                err_msg = f"WebSocket subscription unexpected response: {response}"
-                raise PyBticinoException(err_msg)
-        except AuthError:
-            _LOGGER.exception("Authentication error during WebSocket subscription")
-            raise  # Re-raise AuthError to be handled by connect/run_forever
-        except websockets.exceptions.ConnectionClosed:
-            _LOGGER.warning("WebSocket connection closed during subscription.")
-            raise  # Re-raise to trigger reconnection logic
-        except TimeoutError:
-            _LOGGER.exception("Timeout waiting for WebSocket subscription response.")
-            err_msg = "Timeout waiting for WebSocket subscription response."
-            raise PyBticinoException(err_msg) from None
-        except Exception as e:  # Added 'as e' back
-            _LOGGER.exception("Error during WebSocket subscription")
-            err_msg = f"Error during WebSocket subscription: {e}"
-            raise PyBticinoException(err_msg) from e
+        )
 
     async def _listen(self) -> None:
         """Continuously listen for incoming messages on the WebSocket connection.
@@ -268,15 +243,8 @@ class WebsocketClient:
 
         try:
             access_token = await self._auth_handler.get_access_token()
-            subscribe_message = {
-                "action": "Subscribe",
-                "access_token": access_token,
-                "app_type": "app_camera",
-                "platform": self._platform,
-                "version": self._app_version,
-            }
             _LOGGER.info("Re-subscribing with fresh token on existing connection...")
-            await self._websocket.send(json.dumps(subscribe_message))
+            await self._websocket.send(self._subscribe_message(access_token))
             _LOGGER.info("Re-subscribe message sent successfully.")
         except Exception as e:
             err_msg = f"Re-subscribe failed: {e}"
@@ -287,82 +255,36 @@ class WebsocketClient:
 
         Connects to the WebSocket server, sends the subscription message,
         and creates a background task to listen for incoming messages.
-        Uses a lock to prevent concurrent connection attempts.
+        Uses a lock to prevent concurrent connection attempts. A connection
+        that is still open is closed first: left open, it would deliver every
+        push a second time.
 
         Raises:
-            PyBticinoException: If connection or subscription fails.
-                                Wraps underlying exceptions like `websockets.exceptions`,
-                                `AuthError`, `TimeoutError`.
+            AuthError: If the cloud rejects the username and password.
+            ApiError: If a token cannot be obtained, or if the cloud refuses it.
+            PyBticinoException: If connection or subscription fails for any
+                                other reason. Wraps underlying exceptions like
+                                `websockets.exceptions` and `TimeoutError`.
 
         """
         async with self._connection_lock:
-            if self._is_running:
-                _LOGGER.warning("WebSocket client is already running or connecting. Resetting state.")
-                # Force reset to allow reconnection — prevents stuck state after failed reconnect
-                self._is_running = False
+            if self._websocket:
+                _LOGGER.warning("WebSocket client is already connected. Replacing the connection.")
+                await self._close_connection()
 
             self._is_running = True  # Mark as attempting to run
-            _LOGGER.info(
-                "WebsocketClient.connect: Attempting connection to %s",
-                PUSH_WS_URL,
-            )
+            _LOGGER.info("Connecting to %s", PUSH_WS_URL)
             try:
-                _LOGGER.debug("WebsocketClient.connect: Creating SSL context...")
-                # Create SSL context in executor to avoid blocking calls
-                loop = asyncio.get_running_loop()
-                ssl_context = await loop.run_in_executor(
-                    None,
-                    ssl.create_default_context,
-                )
-                _LOGGER.debug("WebsocketClient.connect: SSL context created.")
-
-                # Increase timeout for connection establishment and add keepalive pings
-                _LOGGER.debug("WebsocketClient.connect: Calling websockets.connect...")
-                # The official Netatmo app does not use application-level ping/pong.
-                # Sending pings can cause the server to drop the connection after ~10min.
-                # We rely on TCP keepalive instead, matching the app's behavior.
-                self._websocket = await websockets.connect(
-                    PUSH_WS_URL,
-                    ssl=ssl_context,
-                    open_timeout=30,
-                    close_timeout=10,
-                    ping_interval=None,
-                    ping_timeout=None,
-                )
-                _LOGGER.info("WebsocketClient.connect: websockets.connect successful.")
-                _LOGGER.debug(
-                    "WebsocketClient.connect: WebSocket state after connect: %s",
-                    self._websocket.state,
-                )
-
-                # Subscribe after connecting
-                _LOGGER.debug("WebsocketClient.connect: Calling self._subscribe...")
+                self._websocket = await open_websocket(PUSH_WS_URL)
                 await self._subscribe()
-                _LOGGER.info("WebsocketClient.connect: self._subscribe successful.")
-
-                # Start the listener task
-                _LOGGER.debug("WebsocketClient.connect: Creating listener task...")
                 self._listener_task = asyncio.create_task(self._listen())
-                _LOGGER.info(
-                    "WebsocketClient.connect: Listener task created and started.",
-                )
-
-            except Exception as e:
-                _LOGGER.exception(
-                    "WebsocketClient.connect: Failed during connection or subscription process",
-                )
-                self._is_running = False  # Reset running state on failure
-                if (
-                    self._websocket and self._websocket.state != State.CLOSED  # Use state check
-                ):  # Check if not closed before trying to close
-                    # Use contextlib.suppress for cleaner error ignoring
-                    with suppress(websockets.exceptions.WebSocketException):
-                        await self._websocket.close()
-                self._websocket = None
-                self._listener_task = None  # Ensure task is cleared
-                # Re-raise as a specific exception for run_forever to catch
-                err_msg = f"WebSocket connection/subscription failed: {e}"
-                raise PyBticinoException(err_msg) from e
+                _LOGGER.info("WebSocket connected, listener started.")
+            except BaseException as err:
+                await self._close_connection()
+                if isinstance(err, AuthError | ApiError) or not isinstance(err, Exception):
+                    raise  # typed errors as they are, and cancellation
+                err_msg = f"WebSocket connection/subscription failed: {err}"
+                raise PyBticinoException(err_msg) from err
 
     async def disconnect(self) -> None:
         """Disconnect the WebSocket client gracefully.
@@ -384,38 +306,32 @@ class WebsocketClient:
                 return
 
             _LOGGER.info("Disconnecting WebSocket client...")
-            self._is_running = False  # Signal intent to stop
+            await self._close_connection()
 
-            if self._listener_task and not self._listener_task.done():
-                self._listener_task.cancel()
-                try:
-                    await self._listener_task
-                except asyncio.CancelledError:
-                    _LOGGER.debug("Listener task successfully cancelled.")
-                except Exception:
-                    _LOGGER.exception(
-                        "Error waiting for listener task cancellation",
-                    )
-            self._listener_task = None
+    async def _close_connection(self) -> None:
+        """Stop the listener and close the socket (caller holds the lock)."""
+        self._is_running = False  # Signal intent to stop
 
-            ws = self._websocket  # Keep a local reference
-            self._websocket = None  # Clear instance reference immediately
-
-            # Check if the local reference exists and use the 'closed' property
-            if ws and ws.state != State.CLOSED:  # Use state check
-                try:
-                    await ws.close()
-                    _LOGGER.info("WebSocket connection closed.")
-                    _LOGGER.debug("WebSocket state after close: %s", ws.state)
-                except websockets.exceptions.WebSocketException as e:
-                    _LOGGER.warning("Error closing WebSocket connection: %s", e)
-            elif ws:
-                _LOGGER.debug(
-                    "WebSocket connection was already closed (state: %s).",
-                    ws.state,
+        if self._listener_task and not self._listener_task.done():
+            self._listener_task.cancel()
+            try:
+                await self._listener_task
+            except asyncio.CancelledError:
+                _LOGGER.debug("Listener task successfully cancelled.")
+            except Exception:
+                _LOGGER.exception(
+                    "Error waiting for listener task cancellation",
                 )
-            else:
-                _LOGGER.debug("No active WebSocket connection object to close.")
+        self._listener_task = None
+
+        ws = self._websocket  # Keep a local reference
+        self._websocket = None  # Clear instance reference immediately
+        if ws and ws.state != State.CLOSED:
+            try:
+                await ws.close()
+                _LOGGER.info("WebSocket connection closed.")
+            except websockets.exceptions.WebSocketException as e:
+                _LOGGER.warning("Error closing WebSocket connection: %s", e)
 
     async def run_forever(self, reconnect_delay: int = 30) -> None:
         """Connect and maintain the WebSocket connection indefinitely.

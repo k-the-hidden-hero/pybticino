@@ -9,7 +9,7 @@ from typing import Any
 import aiohttp
 
 # Import AuthHandler for runtime checks like isinstance
-from .auth import AuthHandler
+from .auth import AuthHandler, api_error_from
 from .const import (
     BASE_URL,
     DEFAULT_ANDROID_VERSION,
@@ -26,30 +26,10 @@ from .const import (
     TURN_ENDPOINT,
     build_user_agent,
 )
-from .exceptions import ApiError, AuthError
+from .exceptions import ApiError
 from .models import Home, Module  # Import basic models
 
 LOG = logging.getLogger(__name__)
-
-
-# Define default device types here or import from const if moved
-DEFAULT_DEVICE_TYPES: list[str] = [
-    "BNMH",
-    "BNCX",
-    "BFII",
-    "BPAC",
-    "BPVC",
-    "BNC1",
-    "BNC3",
-    "BDIY",
-    "BNHY",
-    "NACamera",
-    "NOC",
-    "NDB",
-    "NSD",
-    "NCO",
-    "NDL",
-]
 
 
 class AsyncAccount:
@@ -119,6 +99,7 @@ class AsyncAccount:
         params: dict[str, Any] | None = None,
         json_data: dict[str, Any] | None = None,
         timeout: int = 30,
+        base_url: str = BASE_URL,
     ) -> dict[str, Any]:
         """Make an authenticated asynchronous POST request to the BTicino API.
 
@@ -131,25 +112,23 @@ class AsyncAccount:
             endpoint (str): The API endpoint path (e.g., '/api/homesdata').
             params (Optional[dict[str, Any]]): URL parameters for the request.
             json_data (Optional[dict[str, Any]]): JSON payload for the request body.
-            timeout (int): Request timeout in seconds. Defaults to 15.
+            timeout (int): Request timeout in seconds. Defaults to 30.
+            base_url (str): The host to call. Defaults to the main API.
 
         Returns:
             dict[str, Any]: The JSON response body as a dictionary. Returns an
                             empty dictionary for 204 No Content responses.
 
         Raises:
-            AuthError: If obtaining an access token fails.
-            ApiError: If the API returns an error status code (>= 400),
-                      if the request times out, or if a client-side error occurs.
+            AuthError: If the cloud rejects the username and password.
+            ApiError: If the API returns an error status code (>= 400), with
+                      that code; 408 if the request times out; 0 if it gets no
+                      usable response.
 
         """
-        try:
-            access_token = await self.auth_handler.get_access_token()
-        except AuthError:
-            LOG.exception("Authentication required but failed")
-            raise
+        access_token = await self.auth_handler.get_access_token()
 
-        url = BASE_URL + endpoint
+        url = base_url + endpoint
         user_agent = build_user_agent(
             app_version=self._app_version,
             build_number=self._build_number,
@@ -178,27 +157,15 @@ class AsyncAccount:
                 headers=headers,
                 params=params,
                 json=json_data,
-                timeout=timeout,
+                timeout=aiohttp.ClientTimeout(total=timeout),
             ) as response:
                 LOG.debug("Response status code: %s", response.status)
                 LOG.debug("Response headers: %s", response.headers)
 
                 if response.status >= 400:
-                    error_text = await response.text()
-                    LOG.error(
-                        "API Error Response (%s): %s",
-                        response.status,
-                        error_text,
-                    )
-                    try:
-                        # Try to parse specific error format
-                        error_content = await response.json()
-                        error_message = (
-                            error_content.get("error", {}).get("message") or error_content.get("error") or error_text
-                        )
-                    except (aiohttp.ContentTypeError, ValueError):  # fmt: skip
-                        error_message = error_text
-                    raise ApiError(response.status, error_message)
+                    error = await api_error_from(response)
+                    LOG.debug("POST %s failed: %s", url, error)
+                    raise error
 
                 # Handle empty response body for certain status codes if necessary
                 if response.status == 204:  # No Content
@@ -207,21 +174,12 @@ class AsyncAccount:
                 # Assuming JSON response for successful calls
                 return await response.json()
 
-        except aiohttp.ClientResponseError as http_err:
-            # This might be redundant if ApiError is raised above, but acts as a fallback
-            LOG.exception("HTTP error during API request")
-            if not isinstance(http_err, ApiError):
-                raise ApiError(http_err.status, str(http_err)) from http_err
-            raise  # Re-raise the original ApiError
-        except TimeoutError:
-            LOG.exception("Request timed out: POST %s", url)
-            raise ApiError(408, "Request timed out") from None
-        except aiohttp.ClientError as req_err:
-            LOG.exception("Request error during API request")
-            raise ApiError(0, f"Request error: {req_err}") from req_err
-        except Exception as e:
-            LOG.exception("Unexpected error during API request")
-            raise ApiError(0, f"Unexpected error: {e}") from e
+        except TimeoutError as err:
+            LOG.debug("Request timed out: POST %s", url)
+            raise ApiError(408, "Request timed out") from err
+        except (aiohttp.ClientError, ValueError) as err:
+            LOG.debug("Request error: POST %s: %s", url, err)
+            raise ApiError(0, f"Request error: {err}") from err
 
     async def async_update_topology(
         self,
@@ -243,7 +201,7 @@ class AsyncAccount:
                 update here.
 
         Raises:
-            AuthError: If obtaining an access token fails.
+            AuthError: If the cloud rejects the username and password.
             ApiError: If the API call fails.
 
         """
@@ -326,7 +284,7 @@ class AsyncAccount:
                             is not found (an error is logged).
 
         Raises:
-            AuthError: If obtaining an access token fails.
+            AuthError: If the cloud rejects the username and password.
             ApiError: If the API call fails.
 
         """
@@ -383,8 +341,9 @@ class AsyncAccount:
 
         Raises:
             ValueError: If the provided `home_id` is not found in `self.homes`.
-            AuthError: If obtaining an access token fails.
-            ApiError: If the API call fails.
+            AuthError: If the cloud rejects the username and password.
+            ApiError: If the API call fails, or if the cloud accepts the
+                request and refuses the command (status code 200).
 
         """
         # Basic validation
@@ -440,6 +399,7 @@ class AsyncAccount:
             json_data=payload,
         )
         LOG.debug("Set state result: %s", result)
+        _raise_if_refused(result)
         return result
 
     async def async_get_module_configs(
@@ -462,7 +422,7 @@ class AsyncAccount:
 
         Raises:
             ValueError: If the provided `home_id` is not found in `self.homes`.
-            AuthError: If obtaining an access token fails.
+            AuthError: If the cloud rejects the username and password.
             ApiError: If the API call fails.
         """
         if home_id not in self.homes:
@@ -507,7 +467,7 @@ class AsyncAccount:
 
         Raises:
             ValueError: If the provided `home_id` is not found in `self.homes`.
-            AuthError: If obtaining an access token fails.
+            AuthError: If the cloud rejects the username and password.
             ApiError: If the API call fails.
         """
         if home_id not in self.homes:
@@ -535,6 +495,7 @@ class AsyncAccount:
             json_data=payload,
         )
         LOG.debug("Set module configs result: %s", result)
+        _raise_if_refused(result)
         return result
 
     async def async_get_do_not_disturb_config(
@@ -652,7 +613,7 @@ class AsyncAccount:
                             found (an error is logged).
 
         Raises:
-            AuthError: If obtaining an access token fails.
+            AuthError: If the cloud rejects the username and password.
             ApiError: If the API call fails.
 
         """
@@ -695,44 +656,24 @@ class AsyncAccount:
             ApiError: If the API request fails.
 
         """
-        try:
-            access_token = await self.auth_handler.get_access_token()
-        except AuthError:
-            LOG.exception("Authentication failed for TURN request")
-            raise
-
-        url = TURN_BASE_URL + TURN_ENDPOINT
-        user_agent = build_user_agent(
-            app_version=self._app_version,
-            build_number=self._build_number,
-            android_version=self._android_version,
-            device_info=self._device_info,
+        result = await self._async_post_api_request(
+            endpoint=TURN_ENDPOINT,
+            json_data={"client_type": "user"},
+            timeout=15,
+            base_url=TURN_BASE_URL,
         )
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "User-Agent": user_agent,
-            "Content-Type": "application/json; charset=utf-8",
-        }
+        ice_servers = result.get("body", result).get("iceServers", [])
+        LOG.debug("Got %d ICE servers", len(ice_servers))
+        return ice_servers
 
-        session = await self.auth_handler._get_session()  # type: ignore[protected-access]
 
-        LOG.debug("Fetching TURN servers from %s", url)
-        try:
-            async with session.post(url, headers=headers, json={"client_type": "user"}, timeout=15) as response:
-                if response.status >= 400:
-                    error_text = await response.text()
-                    LOG.error("TURN request failed (%s): %s", response.status, error_text)
-                    raise ApiError(response.status, error_text)
+def _raise_if_refused(result: dict[str, Any]) -> None:
+    """Raise when a command's 200 response says that the command was refused.
 
-                result = await response.json()
-                body = result.get("body", result)
-                ice_servers = body.get("iceServers", [])
-                LOG.debug("Got %d ICE servers", len(ice_servers))
-                return ice_servers
-
-        except TimeoutError:
-            LOG.exception("TURN request timed out")
-            raise ApiError(408, "TURN request timed out") from None
-        except aiohttp.ClientError as e:
-            LOG.exception("TURN request error")
-            raise ApiError(0, f"TURN request error: {e}") from e
+    The cloud answers ``{"status": "ok", "errors": [{"code": 5, "command":
+    "lock", "id": ...}]}`` to a command the module does not take
+    (bticino_intercom#57): the request went through, the door stayed shut.
+    """
+    errors = result.get("errors") or (result.get("body") or {}).get("errors")
+    if errors:
+        raise ApiError(200, f"Command refused: {errors}")

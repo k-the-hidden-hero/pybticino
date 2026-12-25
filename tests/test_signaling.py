@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from pybticino.exceptions import PyBticinoException
+from pybticino.exceptions import ApiError, PyBticinoException
 from pybticino.signaling import SignalingClient
 
 from .conftest import MOCK_ACCESS_TOKEN, MOCK_BRIDGE_ID
@@ -479,7 +479,7 @@ class TestSignalingMessages:
 
         pending = asyncio.create_task(signaling_client.send_player("unmute", timeout=5))
         await asyncio.sleep(0)
-        signaling_client._fail_pending_answers("socket closed")
+        signaling_client._fail_pending("socket closed")
 
         with pytest.raises(PyBticinoException, match="socket closed"):
             await asyncio.wait_for(pending, timeout=0.5)
@@ -905,7 +905,7 @@ class TestResubscribeAck:
         await signaling_client.resubscribe(timeout=2.0)
 
     async def test_resubscribe_raises_on_error_ack(self, signaling_client):
-        """An error status on the subscribe ack raises PyBticinoException."""
+        """A token refused again after its renewal raises a 401."""
 
         async def mock_ws_send(raw: str) -> None:
             asyncio.get_running_loop().call_soon(
@@ -926,8 +926,9 @@ class TestResubscribeAck:
         signaling_client._websocket = mock_ws
         signaling_client._is_connected = True
 
-        with pytest.raises(PyBticinoException, match="Signaling resubscription failed"):
+        with pytest.raises(ApiError, match="Invalid access_token") as err:
             await signaling_client.resubscribe(timeout=2.0)
+        assert err.value.token_rejected
 
     async def test_resubscribe_raises_on_timeout(self, signaling_client):
         """If no subscribe ack arrives before timeout, resubscribe() raises and cleans up."""
@@ -959,7 +960,7 @@ class TestResubscribeAck:
         await sent.wait()
         await signaling_client.disconnect()
 
-        with pytest.raises(PyBticinoException, match="disconnected before resubscribe ack"):
+        with pytest.raises(PyBticinoException, match="disconnected before the ack"):
             await task
 
     async def test_resubscribe_keeps_existing_sessions_and_ignores_offer_ack(self, signaling_client):

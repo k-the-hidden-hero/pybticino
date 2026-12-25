@@ -2,12 +2,12 @@
 """Example: Answer an incoming call from BTicino intercom via WebRTC.
 
 This script demonstrates the answer mode WebRTC flow. It connects to the
-push WebSocket and waits for a doorbell ring (BNC1-rtc offer). When a call
-arrives, it answers via the signaling WebSocket using the session details
-from the push event.
+push WebSocket and waits for a doorbell ring: an offer in a push whose type
+ends in -rtc (BNC1-rtc on a Classe 100X). When a call arrives, it answers via
+the signaling WebSocket using the session details from the push event.
 
 Flow:
-    1. Connect to push WS and wait for BNC1-rtc offer event
+    1. Connect to push WS and wait for the offer
     2. Extract session_id, tag_id, correlation_id, device_id, and SDP from the event
     3. Connect to signaling WS
     4. Call set_session_from_push() to inject session state
@@ -16,8 +16,8 @@ Flow:
     7. WebRTC media flows (signaling only -- no actual video rendering)
 
 Usage:
-    export BTICINO_USERNAME=your@email.com
-    export BTICINO_PASSWORD=yourpassword
+    export BTICINOUSER=your@email.com
+    export BTICINOPASSWORD=yourpassword
     python webrtc_answer_mode.py
 
 This is a signaling-only example -- it demonstrates the protocol but does
@@ -41,8 +41,8 @@ logging.basicConfig(
 _LOGGER = logging.getLogger(__name__)
 
 # Read credentials from environment
-USERNAME = os.getenv("BTICINO_USERNAME")
-PASSWORD = os.getenv("BTICINO_PASSWORD")
+USERNAME = os.getenv("BTICINOUSER")
+PASSWORD = os.getenv("BTICINOPASSWORD")
 
 # Global shutdown event
 shutdown_event = asyncio.Event()
@@ -99,7 +99,7 @@ async def main() -> None:
     """Run the answer mode example."""
     if not USERNAME or not PASSWORD:
         _LOGGER.error(
-            "Set BTICINO_USERNAME and BTICINO_PASSWORD environment variables"
+            "Set BTICINOUSER and BTICINOPASSWORD environment variables"
         )
         sys.exit(1)
 
@@ -152,7 +152,7 @@ async def main() -> None:
             push_type = message.get("push_type", "")
             _LOGGER.info("Push event: %s", push_type)
 
-            if push_type == "BNC1-rtc":
+            if push_type.endswith("-rtc"):
                 extra = message.get("extra_params", {})
                 data = extra.get("data", {})
 
@@ -176,7 +176,7 @@ async def main() -> None:
                 elif data.get("type") in ("terminate", "rescind"):
                     _LOGGER.info("Call %s via push WS", data.get("type"))
 
-            elif push_type == "BNC1-incoming_call":
+            elif push_type.endswith("-incoming_call"):
                 extra = message.get("extra_params", {})
                 _LOGGER.info("Doorbell ring! Snapshot: %s", extra.get("snapshot_url", "none"))
 

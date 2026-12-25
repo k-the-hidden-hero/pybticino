@@ -274,12 +274,13 @@ button sends it on the session it has just answered.
     The one ordering rule is that it must follow the device's own
     `incoming_call` status push on the **push** WS, which on an EasyKit/BDIY can
     trail the call offer by more than a second; earlier than that the device
-    drops it silently and never reports `accepted_call`. It does not have to
-    wait for media: an `unmute` 85 ms after the answer's ack took a call off
-    hold and opened the outdoor microphone, the status push having arrived by
-    then. Nothing on the signalling socket marks the start of media, so a
-    caller that does not watch the push WS can simply wait until its own media
-    is flowing, which is also when the app's button becomes pressable.
+    drops it silently and never reports `accepted_call`.
+
+    Wait for your own media to flow as well, which is when the app's button
+    becomes pressable; nothing on the signalling socket marks that moment. A
+    BDIY took a call off hold on an `unmute` 85 ms after the answer's ack, but a
+    BNC1 hw 200 acked one sent before the media flowed, kept ringing, and
+    reported the call as missed.
 
     An `ok` ack does not prove the call was taken off hold. On a BNC1 an
     `unmute` sent 661 ms before the `incoming_call` push was acked `ok` and
@@ -429,37 +430,39 @@ In offer mode, the device has an approximately **30-second timeout**. If the Web
 
 ## Keepalive
 
-There are **no application-level keepalive messages** during active WebRTC sessions. The official app does not send ping/pong or any heartbeat during calls. TCP keepalive handles the WebSocket connection.
+There are **no application-level keepalive messages** during active WebRTC sessions. The official app does not send ping/pong or any heartbeat during calls. TCP keepalive handles the WebSocket connection: `SignalingClient` and `WebsocketClient` both turn it on, and a dead connection closes after about two minutes.
 
 For the push WS connection (which is long-lived), a fresh token goes on a new connection: `WebsocketClient.resubscribe()` adds a subscription to the existing one, and every push then arrives once more. See [Keeping the Connection Alive](websocket-events.md#keeping-the-connection-alive).
 
 ## TURN/STUN Servers
 
-ICE server credentials for NAT traversal are obtained from the `/turn` endpoint:
+ICE server credentials for NAT traversal come from a host of their own:
 
 ```
-POST https://app.netatmo.net/turn
+POST https://app-turn.netatmo.net/api/getcredentials
 Authorization: Bearer <access_token>
-Content-Type: application/x-www-form-urlencoded
+Content-Type: application/json; charset=utf-8
 
-client_type=user
+{"client_type": "user"}
 ```
 
 The response contains ICE server configurations:
 
 ```json
 {
-    "iceServers": [
-        {
-            "urls": ["turn:turn.netatmo.net:443?transport=tcp"],
-            "username": "temporary_username",
-            "credential": "temporary_password",
-            "credentialType": "password"
-        },
-        {
-            "urls": ["stun:stun.netatmo.net:3478"]
-        }
-    ]
+    "body": {
+        "iceServers": [
+            {
+                "urls": ["turn:turn.netatmo.net:443?transport=tcp"],
+                "username": "temporary_username",
+                "credential": "temporary_password",
+                "credentialType": "password"
+            },
+            {
+                "urls": ["stun:stun.netatmo.net:3478"]
+            }
+        ]
+    }
 }
 ```
 
@@ -480,7 +483,9 @@ signaling = SignalingClient(
 )
 ```
 
-All callbacks are optional and async (`async def`). `on_event` receives signaling events like `terminate`, `rescind`, and error conditions.
+All callbacks are optional and async (`async def`). `on_event` receives the `terminate` and `rescind` events.
+
+One client carries every session of the account. To keep them apart, give each one its own `SessionHandler(on_answer, on_candidate, on_event)`, as the `handler` of `send_offer()` or `send_answer()`. The callbacks above get the messages of the sessions that have none.
 
 #### Methods
 
@@ -488,18 +493,19 @@ All callbacks are optional and async (`async def`). `on_event` receives signalin
 |--------|-------------|
 | `connect()` | Connect and subscribe to the signaling WS |
 | `disconnect()` | Disconnect and clean up session state |
-| `send_offer(device_id, sdp, module_id=None)` | Send an SDP offer (offer mode). Returns `session_id` |
-| `send_answer(sdp, session_id=None, wait_for_ack=True, timeout=10)` | Send an SDP answer (answer mode) and return its ack. Requires prior `set_session_from_push()` |
+| `send_offer(device_id, sdp, module_id=None, handler=None)` | Send an SDP offer (offer mode). Returns `session_id`, raises when the cloud refuses the offer |
+| `send_answer(sdp, session_id=None, wait_for_ack=True, timeout=10, handler=None)` | Send an SDP answer (answer mode) and return its ack. Requires prior `set_session_from_push()` |
 | `send_player(value, session_id=None)` | Send a `player` command, e.g. `unmute` to take an answered call off hold |
 | `send_candidate(candidate, sdp_m_line_index, session_id=None)` | Send an ICE candidate |
 | `send_terminate(session_id=None)` | Terminate a session; the others stay open |
+| `set_session_from_push(session_id, tag_id, correlation_id, device_id)` | Set session state from a push WS event for answer mode |
+| `mark_session_ended(session_id)` | Let the client forget an incoming call that ended with a push |
+| `resubscribe()` | Send the current OAuth token on the existing connection, renewing it if the cloud refuses it. A connection that does not answer is dropped |
+| `ensure_connected()` | Ensure the signaling WS is connected, reconnecting if needed |
 
 The client keeps `tag_id`, `correlation_id` and `device_id` per session, so a
 caller holding several sessions (one per camera, for instance) can address one
 by passing its `session_id`. Without it, the methods use the most recent session.
-| `set_session_from_push(session_id, tag_id, correlation_id, device_id)` | Set session state from a push WS event for answer mode |
-| `resubscribe()` | Re-subscribe on the existing connection with a refreshed OAuth token, without disconnecting |
-| `ensure_connected()` | Ensure the signaling WS is connected, reconnecting if needed |
 
 #### Properties
 
@@ -524,5 +530,6 @@ All signaling methods can raise:
 
 | Exception | When |
 |-----------|------|
-| `PyBticinoException` | Connection failed, message send failed, invalid session state |
-| `AuthError` | OAuth token refresh failed |
+| `AuthError` | The cloud rejected the username and password |
+| `ApiError` | The cloud refused the access token, or no token could be obtained |
+| `PyBticinoException` | Connection failed or closed, offer refused, no ack in time, invalid session state |

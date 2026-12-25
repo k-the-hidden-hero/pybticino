@@ -395,8 +395,9 @@
                 const msg = JSON.parse(event.data);
                 log('WS recv: ' + JSON.stringify(msg).substring(0, 200));
 
-                // Subscribe response
-                if (msg.status === 'ok' && !sessionId) {
+                // Subscribe response. The offer's ack also says "ok", but it
+                // carries the session id, which must not be lost.
+                if (msg.status === 'ok' && msg.session_id == null && !sessionId) {
                     log('Subscribed to signaling WS');
                     resolve();
                     return;

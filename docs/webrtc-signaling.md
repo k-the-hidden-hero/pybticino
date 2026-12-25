@@ -370,6 +370,20 @@ Ends the session. Can be sent by either side.
 }
 ```
 
+**Ack of a terminate for a session that is gone:** harmless. The bridge keeps answering normally. The ack carries the correlation id of the terminate itself, unlike the ack of an answer, which carries the one of the call's offer. Measured on an EasyKit/BDIY.
+
+```json
+{
+    "type": "ack",
+    "correlation_id": "<of the terminate>",
+    "status": "error",
+    "error": {
+        "code": 21,
+        "message": "Nil session"
+    }
+}
+```
+
 ### Rescind
 
 Received when the call is answered by another device (e.g., the physical handset or another app instance).
@@ -423,6 +437,18 @@ Received when the call is answered by another device (e.g., the physical handset
 6. send_terminate() or receive terminate
 7. TERMINATED
 ```
+
+## Sessions Left Open
+
+The bridge keeps a peer slot for a session until the client terminates it, or until its own expiry. A client that stops without terminating (a crash, a restart) leaves the slot taken, and later offers can be refused with `Max number of peers reached`. The official app stores its last session, and terminates it on the next connection when it is younger than 30 s. On an EasyKit/BDIY, a terminate sent from a new connection after the process was killed was accepted while the session was still alive.
+
+`SignalingClient` does the same for every session it has open, when the caller stores them:
+
+```python
+signaling = SignalingClient(auth, open_sessions=load(), on_sessions_changed=save)
+```
+
+A session counts as ours once the cloud has acked the offer or the answer. A call that only rang here, or whose answer was refused or never acked, is not stored: somebody may be talking on it elsewhere, and a terminate could cut them off. The first connection terminates what is younger than 300 s. That is longer than the app's 30 s, because Home Assistant alone takes about a minute to restart.
 
 ## Device Timeout
 
@@ -480,10 +506,12 @@ signaling = SignalingClient(
     on_answer=async_callback,     # (session_id: str, sdp: str) -> None
     on_candidate=async_callback,  # (session_id: str, ice_candidate: dict) -> None
     on_event=async_callback,      # (session_id: str, event_type: str, data: dict) -> None
+    open_sessions=stored,         # what on_sessions_changed was last called with
+    on_sessions_changed=callback, # (sessions: list[dict]) -> None, not async
 )
 ```
 
-All callbacks are optional and async (`async def`). `on_event` receives the `terminate` and `rescind` events.
+All arguments but the first are optional. The last two are for [sessions left open](#sessions-left-open); the other callbacks are async (`async def`). `on_event` receives the `terminate` and `rescind` events.
 
 The client reads the next message only after a callback returns. A method that waits for an ack (`resubscribe`, `ensure_ready`, `send_offer`, and `send_answer` or `send_player` with `wait_for_ack=True`) therefore raises inside a callback: start a task for it.
 

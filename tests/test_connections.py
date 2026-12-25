@@ -3,6 +3,7 @@
 import asyncio
 import json
 import socket
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -675,3 +676,145 @@ def test_keepalive_skips_what_the_system_lacks():
     with patch.object(_connection, "socket", SimpleNamespace(SOL_SOCKET=1, SO_KEEPALIVE=9, IPPROTO_TCP=6)):
         _connection._enable_keepalive(sock)
     sock.setsockopt.assert_called_once_with(1, 9, 1)
+
+
+# Sessions that a client which stopped has left open on the device.
+
+RING = ("ring", "tag-ring", "1", BRIDGE)
+
+
+@pytest.fixture
+async def start(cloud, auth):
+    """Return a function that starts a client from what the last one has stored."""
+    stored, clients = [], []
+
+    async def start(**options):
+        def store(sessions):
+            start.writes += 1
+            stored[:] = json.loads(json.dumps(sessions))
+
+        client = SignalingClient(auth, open_sessions=list(stored), on_sessions_changed=store, **options)
+        clients.append(client)
+        await client.connect()
+        await asyncio.sleep(0.05)
+        return client
+
+    start.stored, start.writes = stored, 0
+    yield start
+    for client in clients:
+        await client.disconnect()
+
+
+def _ids(messages):
+    return [m["session_id"] for m in messages]
+
+
+async def test_the_next_start_closes_a_live_view_left_open(cloud, start):
+    """Its peer slot stays taken otherwise, and the device has very few."""
+    await (await start()).send_offer(BRIDGE, "sdp", "x")
+    assert cloud.sent("terminate") == []
+
+    await start()
+
+    (terminate,) = cloud.sent("terminate")
+    assert (terminate["session_id"], terminate["tag_id"], terminate["device_id"]) == ("session-x", "tag-x", BRIDGE)
+    assert start.stored == []
+
+
+async def test_the_next_start_closes_an_answered_call(cloud, start):
+    """Also when the push of the ring comes again after the answer."""
+    client = await start()
+    client.set_session_from_push(*RING)
+    cloud.reply = lambda m: {"type": "ack", "status": "ok", "correlation_id": m["correlation_id"]}
+    await client.send_answer("sdp", "ring")
+    client.set_session_from_push(*RING)
+    cloud.reply = cloud.accept
+
+    await start()
+
+    assert _ids(cloud.sent("terminate")) == ["ring"]
+
+
+@pytest.mark.parametrize("answer", ["none", "refused", "unconfirmed", "not waited for"])
+async def test_a_call_that_may_be_someone_elses_is_left_alone(answer, cloud, start):
+    """Somebody could be talking on the indoor unit or on a phone."""
+    client = await start()
+    client.set_session_from_push(*RING)
+    if answer == "refused":
+        cloud.reply = lambda m: {"type": "ack", "correlation_id": m["correlation_id"], "error": REFUSED_TOKEN}
+        assert (await client.send_answer("sdp", "ring"))["error"]
+    elif answer == "unconfirmed":
+        with pytest.raises(PyBticinoException, match="Timeout"):
+            await client.send_answer("sdp", "ring", timeout=0.01)
+    elif answer == "not waited for":
+        await client.send_answer("sdp", "ring", wait_for_ack=False)
+    cloud.reply = cloud.accept
+
+    await start()
+
+    assert cloud.sent("terminate") == []
+
+
+@pytest.mark.parametrize("end", ["terminate", "push", "socket"])
+async def test_a_session_that_has_ended_is_not_closed_again(end, cloud, start):
+    """After a rescind it belongs to whoever has taken the call."""
+    client = await start()
+    await client.send_offer(BRIDGE, "sdp", "x")
+    if end == "terminate":
+        await client.send_terminate("session-x")
+    elif end == "push":
+        client.mark_session_ended("session-x")
+    else:
+        await cloud.send(session_id="session-x", data={"type": "rescind"})
+    assert start.stored == []
+
+
+async def test_only_the_sessions_still_open_are_stored(cloud, start):
+    """One entry per camera, and one write per change."""
+    client = await start()
+    await client.send_offer(BRIDGE, "sdp", "a")
+    await client.send_offer(BRIDGE, "sdp", "b")
+    client.set_session_from_push(*RING)
+    await client.send_terminate("session-a")
+    assert _ids(start.stored) == ["session-b"]
+    assert start.writes == 3
+
+
+async def test_an_old_session_is_forgotten(cloud, start):
+    """The device has given its slot back by itself."""
+    old = {"session_id": "old", "tag_id": "tag", "device_id": BRIDGE, "opened": time.time() - 301}
+    start.stored.append(old)
+    await start()
+    assert cloud.sent("terminate") == []
+    assert start.stored == []
+
+
+async def test_a_new_connection_keeps_the_sessions_in_use(cloud, start):
+    """The live view goes on while the signaling reconnects."""
+    client = await start()
+    await client.send_offer(BRIDGE, "sdp", "x")
+    await cloud.connections[-1].close()
+    await asyncio.sleep(0.05)
+    await client.ensure_connected()
+    await asyncio.sleep(0.05)
+    assert cloud.sent("terminate") == []
+    assert _ids(start.stored) == ["session-x"]
+
+
+async def test_connecting_again_closes_what_a_disconnect_left_open(cloud, start):
+    """The client has forgotten the session, but the device has not."""
+    client = await start()
+    await client.send_offer(BRIDGE, "sdp", "x")
+    await client.disconnect()
+    assert _ids(start.stored) == ["session-x"]
+    await client.connect()
+    await asyncio.sleep(0.05)
+    assert _ids(cloud.sent("terminate")) == ["session-x"]
+    assert start.stored == []
+
+
+async def test_the_reply_for_a_session_already_gone_is_no_warning(cloud, start, caplog):
+    """It is what a terminate gets when the device was quicker."""
+    await start()
+    await cloud.send(type="ack", correlation_id="7", error={"code": 21, "message": "Nil session"})
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]

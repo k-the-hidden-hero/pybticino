@@ -17,7 +17,7 @@ Browser compatibility note:
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 import itertools
@@ -40,6 +40,13 @@ _LOGGER = logging.getLogger(__name__)
 # pending ack for every outgoing signaling message, whatever its type.
 ANSWER_ACK_TIMEOUT = 10
 OFFER_ACK_TIMEOUT = 30
+
+# How old a session left open may be, in seconds, for the next connection to
+# still close it. The official app gives it 30 s, but Home Assistant alone takes
+# longer than that to restart, and closing a session that is gone does no harm.
+LEFT_OPEN_MAX_AGE = 300
+
+NIL_SESSION = 21  # The error for a message about a session that is gone.
 
 # Type aliases for callbacks
 OnAnswerCallback = Callable[[str, str], Awaitable[None]]  # (session_id, sdp)
@@ -69,6 +76,9 @@ class _Session:
     device_id: str | None
     handler: SessionHandler | None = field(default=None, kw_only=True)
     ended: bool = field(default=False, kw_only=True)
+    # When the cloud confirmed that the session is ours: it took our offer or
+    # our answer. Until then a call may belong to whoever else has answered it.
+    opened: float | None = field(default=None, kw_only=True)
 
 
 def _subscribe_message(access_token: str) -> str:
@@ -82,6 +92,20 @@ def _subscribe_message(access_token: str) -> str:
             "platform": "android",
         }
     )
+
+
+def _terminate_message(
+    session_id: str, tag_id: str | None, device_id: str | None, correlation_id: str | None
+) -> dict[str, Any]:
+    """Return the message that closes a session."""
+    return {
+        "action": "rtc",
+        "data": {"type": "terminate"},
+        "session_id": session_id,
+        "tag_id": tag_id,
+        "device_id": device_id,
+        "correlation_id": correlation_id,
+    }
 
 
 class SignalingClient:
@@ -98,6 +122,9 @@ class SignalingClient:
         on_answer: OnAnswerCallback | None = None,
         on_candidate: OnCandidateCallback | None = None,
         on_event: OnEventCallback | None = None,
+        *,
+        open_sessions: Iterable[dict[str, Any]] = (),
+        on_sessions_changed: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> None:
         """Initialize the signaling client.
 
@@ -109,6 +136,13 @@ class SignalingClient:
                           Called with (session_id, ice_candidate_dict).
             on_event: Async callback for other signaling events (rescind, terminate).
                       Called with (session_id, event_type, full_data).
+            open_sessions: What `on_sessions_changed` was last called with
+                      before the process stopped. The first connection closes
+                      these sessions, because each one holds a peer slot of the
+                      device, which has very few.
+            on_sessions_changed: Called with the sessions this client has open,
+                      as JSON-serializable dicts, whenever they change. Store
+                      them right away, for the next start.
 
         The callbacks get the messages of every session that has no handler of
         its own (see `send_offer` and `send_answer`).
@@ -150,6 +184,12 @@ class SignalingClient:
         # Every open session, so a caller holding several can address one.
         self._sessions: dict[str, _Session] = {}
 
+        # Sessions this client has forgotten without closing them: before a
+        # restart, or in disconnect().
+        self._left_open = list(open_sessions)
+        self._on_sessions_changed = on_sessions_changed
+        self._reported_sessions = list(self._left_open)
+
         # Most recent session (set after successful offer ack). Used when a
         # send method is called without a session_id.
         self._session_id: str | None = None
@@ -182,6 +222,7 @@ class SignalingClient:
                 self._listener_task = asyncio.create_task(self._listen())
                 self._is_connected = True
                 _LOGGER.info("Signaling client connected and subscribed")
+                await self._close_left_open()
 
             except BaseException as e:
                 self._is_connected = False
@@ -210,6 +251,7 @@ class SignalingClient:
             ws, self._websocket = self._websocket, None
 
             # Clear session state
+            self._left_open = self._open_sessions()
             self._sessions.clear()
             self._unmuted_sessions.clear()
             self._session_id = None
@@ -377,14 +419,16 @@ class SignalingClient:
         corr_id = self._match_pending_offer(message)
         if corr_id is None:
             # A subscribe, candidate or terminate ack: no offer is waiting on it.
-            if message.get("error"):
-                _LOGGER.warning("The cloud refused a message: %s", message)
+            if error := message.get("error"):
+                gone = isinstance(error, dict) and error.get("code") == NIL_SESSION
+                _LOGGER.log(logging.DEBUG if gone else logging.WARNING, "The cloud refused a message: %s", message)
             return
 
         fut = self._pending_acks.pop(corr_id)
         session = self._offered_sessions.pop(corr_id, None) or _Session(None, corr_id, None)
         if session_id and not message.get("error"):
             session.tag_id = tag_id
+            session.opened = time.time()
             self._add_session(session_id, session)
         if not fut.done():
             fut.set_result(message)
@@ -398,6 +442,7 @@ class SignalingClient:
         self._sessions = {sid: known for sid, known in self._sessions.items() if not known.ended}
         self._sessions[session_id] = session
         self._unmuted_sessions &= self._sessions.keys()
+        self._report_sessions()
 
     def mark_session_ended(self, session_id: str) -> None:
         """Let the client forget a session that is over.
@@ -408,6 +453,36 @@ class SignalingClient:
         """
         if session := self._sessions.get(session_id):
             session.ended = True
+            self._report_sessions()
+
+    def _open_sessions(self) -> list[dict[str, Any]]:
+        """Return the sessions on the device that are ours to close."""
+        return self._left_open + [
+            {"session_id": sid, "tag_id": session.tag_id, "device_id": session.device_id, "opened": session.opened}
+            for sid, session in self._sessions.items()
+            if session.opened and not session.ended
+        ]
+
+    def _report_sessions(self) -> None:
+        """Hand the open sessions to the caller, if they have changed."""
+        sessions = self._open_sessions()
+        if self._on_sessions_changed and sessions != self._reported_sessions:
+            self._reported_sessions = sessions
+            self._on_sessions_changed(sessions)
+
+    async def _close_left_open(self) -> None:
+        """Give back the peer slots of the sessions nobody can use any more."""
+        left_open, self._left_open = self._left_open, []
+        for left in left_open:
+            if time.time() - left["opened"] < LEFT_OPEN_MAX_AGE:
+                _LOGGER.info("Closing session %s, left open before", left["session_id"])
+                with suppress(PyBticinoException):  # The caller's own message will fail too.
+                    await self._send(
+                        _terminate_message(
+                            left["session_id"], left["tag_id"], left["device_id"], str(next(self._correlation_ids))
+                        )
+                    )
+        self._report_sessions()
 
     def _match_pending_answer(self, ack: dict[str, Any]) -> str | None:
         """Return the correlation id of the pending answer this ack answers.
@@ -748,6 +823,8 @@ class SignalingClient:
             _LOGGER.warning("Answer to session %s refused: %s", sid, ack["error"])
         else:
             _LOGGER.debug("Answer to session %s acked", sid)
+            session.opened = time.time()
+            self._report_sessions()
         return ack
 
     async def send_player(
@@ -920,17 +997,10 @@ class SignalingClient:
             if pending is not None and not pending.done():
                 pending.set_exception(PyBticinoException(f"Session {sid} was terminated before the answer was acked"))
 
-        message = {
-            "action": "rtc",
-            "data": {"type": "terminate"},
-            "session_id": sid,
-            "tag_id": session.tag_id,
-            "device_id": session.device_id,
-            "correlation_id": session.correlation_id,
-        }
-        await self._send(message)
+        await self._send(_terminate_message(sid, session.tag_id, session.device_id, session.correlation_id))
         _LOGGER.info("Terminate sent for session %s", sid)
         self._sessions.pop(sid, None)
+        self._report_sessions()
         self._unmuted_sessions.discard(sid)
         if sid == self._session_id:
             self._session_id = None
@@ -956,12 +1026,12 @@ class SignalingClient:
             device_id: The bridge MAC (extra_params.device_id).
 
         """
-        known = self._sessions.get(session_id)
-        self._add_session(
-            session_id,
-            # The push arrives in copies, also after the call has been answered.
-            _Session(tag_id, correlation_id, device_id, handler=known.handler if known else None),
-        )
+        # The push arrives in copies, also while the call is being answered.
+        session = self._sessions.get(session_id) or _Session(None, None, None)
+        session.tag_id = tag_id
+        session.correlation_id = correlation_id
+        session.device_id = device_id
+        self._add_session(session_id, session)
         self._session_id = session_id
         self._tag_id = tag_id
         self._correlation_id = correlation_id

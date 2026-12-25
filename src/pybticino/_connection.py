@@ -9,7 +9,7 @@ from typing import Any
 import websockets
 
 from .auth import AuthHandler
-from .exceptions import ApiError, PyBticinoException
+from .exceptions import PyBticinoException
 
 # A dead connection is noticed after about two minutes: one of silence, then
 # six unanswered probes. TCP_KEEPALIVE is what macOS calls TCP_KEEPIDLE.
@@ -58,8 +58,9 @@ async def subscribe(auth_handler: AuthHandler, exchange: Callable[[str], Awaitab
             cloud's response.
 
     Raises:
-        ApiError: If the cloud refuses the renewed token as well.
-        PyBticinoException: If it refuses the subscription for another reason.
+        PyBticinoException: If the cloud refuses the subscription. Also when
+            it refuses the renewed token: the login behind that token worked,
+            so the credentials are good and the caller can try again later.
 
     """
     token = await auth_handler.get_access_token()
@@ -76,9 +77,7 @@ async def subscribe(auth_handler: AuthHandler, exchange: Callable[[str], Awaitab
 
 def refusal(response: dict[str, Any], what: str) -> PyBticinoException:
     """Return the exception for a WebSocket response that refuses a message."""
-    error = response.get("error")
-    message = f"{what} refused: {error or response}"
-    return ApiError(401, message) if _is_token_error(error) else PyBticinoException(message)
+    return PyBticinoException(f"{what} refused: {response.get('error') or response}")
 
 
 def _is_token_error(error: Any) -> bool:

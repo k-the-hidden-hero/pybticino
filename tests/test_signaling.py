@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from pybticino.exceptions import ApiError, PyBticinoException
+from pybticino.exceptions import PyBticinoException
 from pybticino.signaling import SignalingClient
 
 from .conftest import MOCK_ACCESS_TOKEN, MOCK_BRIDGE_ID
@@ -905,7 +905,7 @@ class TestResubscribeAck:
         await signaling_client.resubscribe(timeout=2.0)
 
     async def test_resubscribe_raises_on_error_ack(self, signaling_client):
-        """A token refused again after its renewal raises a 401."""
+        """A token refused again after its renewal raises the cloud's reason."""
 
         async def mock_ws_send(raw: str) -> None:
             asyncio.get_running_loop().call_soon(
@@ -926,9 +926,8 @@ class TestResubscribeAck:
         signaling_client._websocket = mock_ws
         signaling_client._is_connected = True
 
-        with pytest.raises(ApiError, match="Invalid access_token") as err:
+        with pytest.raises(PyBticinoException, match="Invalid access_token"):
             await signaling_client.resubscribe(timeout=2.0)
-        assert err.value.token_rejected
 
     async def test_resubscribe_raises_on_timeout(self, signaling_client):
         """If no subscribe ack arrives before timeout, resubscribe() raises and cleans up."""

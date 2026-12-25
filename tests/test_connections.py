@@ -144,13 +144,28 @@ async def test_a_refused_token_is_renewed_while_subscribing(client_name, cloud, 
 
 
 @pytest.mark.parametrize("client_name", ["push", "signaling"])
-async def test_a_token_refused_twice_is_a_401_and_leaves_nothing_open(client_name, cloud, auth, push):
-    """The caller learns that it is the token, not the connection."""
+async def test_a_token_refused_twice_is_a_failed_connection_and_leaves_nothing_open(client_name, cloud, auth, push):
+    """The login worked, so this must not look like a wrong password: the caller tries again later."""
     client = push if client_name == "push" else SignalingClient(auth)
     cloud.reply = lambda m: {"error": REFUSED_TOKEN}
-    with pytest.raises(ApiError) as err:
+    with pytest.raises(PyBticinoException, match="Invalid access_token") as err:
         await client.connect()
-    assert err.value.token_rejected
+    assert not isinstance(err.value, ApiError)
+    await asyncio.sleep(0.05)
+    assert cloud.open == 0
+
+
+@pytest.mark.parametrize("client_name", ["push", "signaling"])
+async def test_giving_up_on_connecting_leaves_nothing_open(client_name, cloud, auth, push):
+    """A connection nobody holds would keep its subscription for ever."""
+    client = push if client_name == "push" else SignalingClient(auth)
+    cloud.reply = lambda m: None
+    connecting = asyncio.create_task(client.connect())
+    await asyncio.sleep(0.05)
+    assert cloud.open == 1
+    connecting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
     await asyncio.sleep(0.05)
     assert cloud.open == 0
 
@@ -205,6 +220,31 @@ async def test_a_silent_signaling_connection_is_replaced(cloud, signaling):
     await signaling.send_answer("sdp", "ring", wait_for_ack=False)  # the ring is still answerable
 
 
+async def test_the_end_of_an_old_connection_leaves_the_new_one_alone(cloud, signaling):
+    """The old listener can stop after the new connection has an offer waiting."""
+    old_listener, old_socket = signaling._listener_task, signaling._websocket
+    signaling._is_connected = False
+    await signaling.connect()
+    cloud.reply = lambda m: None
+    offer = asyncio.create_task(signaling.send_offer(BRIDGE, "sdp", "x"))
+    await asyncio.sleep(0.05)
+    await old_socket.close()
+    await old_listener
+    assert signaling.is_connected
+    await cloud.send(**cloud.accept(cloud.sent("offer")[0]))
+    assert await offer == "session-x"
+
+
+async def test_sending_on_a_connection_that_closes_is_a_library_error(cloud, signaling):
+    """Callers catch the library's errors, not those of the socket below."""
+    signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
+    closing = asyncio.create_task(signaling._websocket.close())
+    await asyncio.sleep(0)
+    with pytest.raises(PyBticinoException):
+        await signaling.send_terminate("ring")
+    await closing
+
+
 async def test_a_refused_offer_raises_with_the_reason(cloud, signaling):
     """An empty session id left the viewer waiting for ever."""
     refused = {"type": "ack", "error": {"code": 9, "message": "Device unreachable"}}
@@ -242,6 +282,39 @@ async def test_a_session_opened_after_the_caller_gave_up_is_closed(cloud, signal
     await cloud.send(**cloud.accept(cloud.sent("offer")[0]))
     (terminate,) = cloud.sent("terminate")
     assert (terminate["session_id"], terminate["tag_id"], terminate["device_id"]) == ("session-x", "tag-x", BRIDGE)
+
+
+@pytest.mark.parametrize("ack_first", [True, False])
+async def test_a_session_opened_just_as_the_caller_gives_up_is_closed(ack_first, cloud, signaling):
+    """The ack and the cancellation can meet in one turn of the event loop."""
+    cloud.reply = lambda m: None
+    offer = asyncio.create_task(signaling.send_offer(BRIDGE, "sdp", "x"))
+    await asyncio.sleep(0.05)
+    ack = cloud.accept(cloud.sent("offer")[0])
+    if not ack_first:
+        offer.cancel()
+    await signaling._handle_ack(ack)
+    if ack_first:
+        offer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await offer
+    await asyncio.sleep(0.05)
+    assert [m["session_id"] for m in cloud.sent("terminate")] == ["session-x"]
+
+
+async def test_a_refusal_just_as_the_caller_gives_up_closes_no_other_session(cloud, signaling):
+    """A refusal names no session, and the other camera's must stay open."""
+    await signaling.send_offer(BRIDGE, "sdp", "other")
+    cloud.reply = lambda m: None
+    offer = asyncio.create_task(signaling.send_offer(BRIDGE, "sdp", "x"))
+    await asyncio.sleep(0.05)
+    corr = cloud.sent("offer")[-1]["correlation_id"]
+    await signaling._handle_ack({"type": "ack", "correlation_id": corr, "error": {"code": 9, "message": "no"}})
+    offer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await offer
+    await asyncio.sleep(0.05)
+    assert cloud.sent("terminate") == []
 
 
 async def test_each_session_reaches_its_own_handler(cloud, signaling):
@@ -286,6 +359,14 @@ async def test_finished_sessions_are_forgotten(cloud, signaling):
     await signaling.send_terminate("ring-49")  # its caller may still close it
     await asyncio.sleep(0.05)
     assert len(cloud.sent("terminate")) == 1
+
+
+async def test_a_session_the_device_ended_is_forgotten(cloud, signaling):
+    """The end can arrive on the signaling socket instead of as a push."""
+    signaling.set_session_from_push("ended", "tag", "1", BRIDGE)
+    await cloud.send(session_id="ended", data={"type": "terminate"})
+    signaling.set_session_from_push("next", "tag", "2", BRIDGE)
+    assert list(signaling._sessions) == ["next"]
 
 
 async def test_a_refusal_nobody_waits_for_is_logged(cloud, signaling, caplog):

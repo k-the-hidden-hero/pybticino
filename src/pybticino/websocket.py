@@ -98,8 +98,7 @@ class WebsocketClient:
                                 occurs waiting for the response, or if the
                                 server returns a non-ok status.
             AuthError: If the cloud rejects the username and password.
-            ApiError: If a token cannot be obtained, or if the cloud refuses
-                      the renewed one too.
+            ApiError: If a token cannot be obtained.
             websockets.exceptions.ConnectionClosed: If the connection closes
                                                     during subscription.
 
@@ -261,7 +260,7 @@ class WebsocketClient:
 
         Raises:
             AuthError: If the cloud rejects the username and password.
-            ApiError: If a token cannot be obtained, or if the cloud refuses it.
+            ApiError: If a token cannot be obtained.
             PyBticinoException: If connection or subscription fails for any
                                 other reason. Wraps underlying exceptions like
                                 `websockets.exceptions` and `TimeoutError`.

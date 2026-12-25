@@ -3,7 +3,7 @@
 import asyncio
 import time
 
-from aioresponses import aioresponses
+from aioresponses import CallbackResult, aioresponses
 import pytest
 
 from pybticino import ApiError, AsyncAccount, AuthError, AuthHandler
@@ -145,8 +145,13 @@ async def test_an_outage_keeps_the_refresh_token(auth):
 async def test_concurrent_callers_share_one_refresh(auth):
     """A refresh token may be good for one use only."""
     auth.set_tokens("token-1", "refresh-1", expires_at=1)
+
+    async def answer(url, **kwargs):
+        await asyncio.sleep(0.01)  # long enough for the others to arrive
+        return CallbackResult(payload=build_token_response(access_token="token-2"))
+
     with aioresponses() as m:
-        m.post(TOKEN_URL, payload=build_token_response(access_token="token-2"))
+        m.post(TOKEN_URL, callback=answer, repeat=True)
         tokens = await asyncio.gather(*(auth.get_access_token() for _ in range(3)))
         assert len(_requests(m, TOKEN_URL)) == 1
     assert tokens == ["token-2"] * 3

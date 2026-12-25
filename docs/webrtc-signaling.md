@@ -531,5 +531,5 @@ All signaling methods can raise:
 | Exception | When |
 |-----------|------|
 | `AuthError` | The cloud rejected the username and password |
-| `ApiError` | The cloud refused the access token, or no token could be obtained |
-| `PyBticinoException` | Connection failed or closed, offer refused, no ack in time, invalid session state |
+| `ApiError` | No access token could be obtained |
+| `PyBticinoException` | Connection failed or closed, subscription or offer refused, no ack in time, invalid session state |

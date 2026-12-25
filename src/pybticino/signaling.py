@@ -343,7 +343,8 @@ class SignalingClient:
         corr = message.get("correlation_id")
         _LOGGER.debug("Received ack: session_id=%s, tag_id=%s", session_id, tag_id)
 
-        if str(corr) not in self._pending_acks and (late := self._offered_sessions.pop(str(corr), None)):
+        waiter = self._pending_acks.get(str(corr))
+        if (waiter is None or waiter.done()) and (late := self._offered_sessions.pop(str(corr), None)):
             # Whoever made this offer has given up. The session it opened holds
             # one of the device's few peer slots until it is closed.
             if session_id:
@@ -462,7 +463,11 @@ class SignalingClient:
         if not self._websocket or self._websocket.state == State.CLOSED:
             raise PyBticinoException("Signaling WS not connected")
         _LOGGER.debug("Signaling send: %s", message)
-        await self._websocket.send(json.dumps(message))
+        try:
+            await self._websocket.send(json.dumps(message))
+        except websockets.exceptions.ConnectionClosed as e:
+            err_msg = "Signaling WS closed while sending"
+            raise PyBticinoException(err_msg) from e
 
     async def resubscribe(self, timeout: float = 10.0) -> None:
         """Re-subscribe on the existing connection with a fresh token and wait for ack.
@@ -482,9 +487,9 @@ class SignalingClient:
 
         Raises:
             AuthError: If the cloud rejects the username and password.
-            ApiError: If a token cannot be obtained, or if the cloud refuses it.
-            PyBticinoException: If not connected, if the ack reports another
-                error, if the connection closes, or if waiting times out.
+            ApiError: If a token cannot be obtained.
+            PyBticinoException: If not connected, if the cloud refuses the
+                subscription, if the connection closes, or if waiting times out.
 
         """
         async with self._resubscribe_lock:
@@ -508,6 +513,9 @@ class SignalingClient:
         try:
             await ws.send(_subscribe_message(access_token))
             return await asyncio.wait_for(ack_future, timeout=timeout)
+        except websockets.exceptions.ConnectionClosed as e:
+            err_msg = "Signaling WS closed while resubscribing"
+            raise PyBticinoException(err_msg) from e
         except TimeoutError as e:
             # Not a polite close: the other end would have to answer that too.
             self._is_connected = False
@@ -549,11 +557,10 @@ class SignalingClient:
             The session_id assigned by the server.
 
         Raises:
-            ApiError: If the cloud refuses the offer because of its token.
-            PyBticinoException: If the cloud refuses the offer for another
-                reason, the ack does not arrive in time or the socket closes
-                first. If the caller gives up and the ack arrives later, the
-                client closes the session it opened.
+            PyBticinoException: If the cloud refuses the offer, the ack does
+                not arrive in time or the socket closes first. If the caller
+                gives up and the ack arrives later, the client closes the
+                session it opened.
 
         """
         correlation_id = str(next(self._correlation_ids))
@@ -584,7 +591,14 @@ class SignalingClient:
         try:
             await self._send(message)
             ack = await asyncio.wait_for(ack_future, timeout=OFFER_ACK_TIMEOUT)
-        except TimeoutError as e:
+        except (TimeoutError, asyncio.CancelledError) as e:
+            if ack_future.done() and not ack_future.cancelled():
+                # The ack came in the very moment the caller gave up.
+                with suppress(PyBticinoException):
+                    if opened := ack_future.result().get("session_id"):
+                        await self.send_terminate(opened)
+            if isinstance(e, asyncio.CancelledError):
+                raise
             err_msg = "Timeout waiting for offer ack"
             raise PyBticinoException(err_msg) from e
         finally:

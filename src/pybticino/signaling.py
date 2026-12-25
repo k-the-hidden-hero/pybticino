@@ -175,6 +175,7 @@ class SignalingClient:
                 return
 
             _LOGGER.info("Connecting to signaling WS: %s", RTC_WS_URL)
+            self._fail_pending("Signaling socket closed before the ack")
             try:
                 self._websocket = await open_websocket(RTC_WS_URL)
                 await self._subscribe()
@@ -532,11 +533,9 @@ class SignalingClient:
         if self._is_connected and self._websocket and self._websocket.state != State.CLOSED:
             return
         _LOGGER.info("Signaling not connected, reconnecting...")
-        if self._is_connected:
-            # Closed, and the listener has not noticed yet. disconnect() would
-            # also forget the sessions, and with them a call that is ringing.
-            self._is_connected = False
-            self._fail_pending("Signaling socket closed before the ack")
+        # It may be closed without the listener's notice. disconnect() would also
+        # forget the sessions, and with them a call that is ringing.
+        self._is_connected = False
         await self.connect()
 
     async def ensure_ready(self, timeout: float = 10.0) -> None:

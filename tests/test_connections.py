@@ -453,6 +453,21 @@ async def test_a_connection_that_closes_while_a_callback_runs_is_replaced(cloud,
     assert cloud.open == 1
 
 
+async def test_an_offer_of_a_dead_connection_fails_with_it(cloud, signaling):
+    """It would take the answer to the next offer, when an ack names none."""
+    busy = asyncio.Event()
+    signaling._on_event = lambda *_: busy.wait()
+    signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
+    await cloud.send(session_id="ring", data={"type": "rescind"})
+    old = cloud.connections[-1]
+    cloud.reply = lambda message: None if cloud.connections[-1] is old else Cloud.accept(message)
+    offer = asyncio.create_task(signaling.send_offer(BRIDGE, "sdp", "x"))
+    await signaling.ensure_ready(timeout=0.1)
+    with pytest.raises(PyBticinoException, match="before the ack"):
+        await asyncio.wait_for(offer, 0.5)
+    busy.set()
+
+
 async def test_reconnecting_keeps_a_ringing_call(cloud, signaling):
     """The socket can be closed for a moment before its listener notices."""
     signaling.set_session_from_push("ring", "tag", "1", BRIDGE)

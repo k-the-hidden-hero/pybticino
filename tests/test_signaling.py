@@ -1008,6 +1008,7 @@ class RecordingPersistence:
         self.saved.append(record)
         if self.fail_save:
             raise RuntimeError("storage broken")
+        self.records[record.session_id] = record
 
     async def clear_session(self, session_id):
         self.cleared.append(session_id)
@@ -1073,6 +1074,47 @@ class TestSessionPersistence:
         assert record.session_id == "push-sess"
         assert record.tag_id == "push-tag"
         assert record.device_id == MOCK_BRIDGE_ID
+
+    @staticmethod
+    async def _answer(auth_handler, **kwargs):
+        """Answer a call and return the client, its storage and the running task."""
+        persistence = RecordingPersistence()
+        client = SignalingClient(auth_handler=auth_handler, session_persistence=persistence)
+        _capture_sends(client)
+        client.set_session_from_push(
+            session_id="push-sess", tag_id="push-tag", correlation_id="push-corr", device_id=MOCK_BRIDGE_ID
+        )
+        task = asyncio.create_task(client.send_answer("sdp", session_id="push-sess", **kwargs))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        return client, persistence, task
+
+    async def test_an_answer_is_persisted_while_its_ack_is_pending(self, mock_auth_handler):
+        """The device may have taken the call already: an unclean stop here must find the id."""
+        client, persistence, task = await self._answer(mock_auth_handler)
+        assert not task.done()
+        assert list(persistence.records) == ["push-sess"]
+
+        await client._handle_message({"type": "ack", "status": "ok", "correlation_id": "push-corr"})
+        await task
+        assert list(persistence.records) == ["push-sess"]
+
+    async def test_a_refused_answer_leaves_no_record(self, mock_auth_handler):
+        """The call never became ours, so a later connect must not end it."""
+        client, persistence, task = await self._answer(mock_auth_handler)
+        error = {"code": 2, "message": "Invalid access_token"}
+        await client._handle_message({"type": "ack", "status": "error", "correlation_id": "push-corr", "error": error})
+
+        assert (await task)["error"] == error
+        assert persistence.records == {}
+
+    async def test_an_answer_without_an_ack_keeps_its_record(self, mock_auth_handler):
+        """A lost ack says nothing about the answer: the device may be holding a slot for it."""
+        _client, persistence, task = await self._answer(mock_auth_handler, timeout=0.01)
+        with pytest.raises(PyBticinoException, match="Timeout"):
+            await task
+
+        assert list(persistence.records) == ["push-sess"]
 
     async def test_send_terminate_clears_only_its_own_record(self, mock_auth_handler):
         """A clean terminate closes one session on the bridge and one record in storage."""

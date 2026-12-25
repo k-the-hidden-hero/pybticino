@@ -452,7 +452,8 @@ on the next signaling connect, terminates it if it is younger than 30 s.
 
 `SignalingClient` accepts an optional `session_persistence` hook (see
 `pybticino.persistence`): when one is provided, every session this client opens with an
-offer or answers is saved with a timestamp, a clean `send_terminate` clears its record,
+offer or answers is saved with a timestamp, a clean `send_terminate` or a refused answer
+clears its record,
 and each `connect()` loads the stored sessions and terminates every addressable one that
 is not live on this client and younger than `orphan_session_max_age` (default 300 s —
 wider than the app's 30 s on purpose, because a terminate for an already-expired session

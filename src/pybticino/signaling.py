@@ -651,8 +651,10 @@ class SignalingClient:
         try:
             await self._send(message)
             _LOGGER.info("Answer sent for session %s", sid)
-            # Only now is the call ours to end: one that rings here and is taken
-            # on the indoor unit must not be terminated by a later connect.
+            # Only now can the call be ours to end: one that rings here and is
+            # taken on the indoor unit must not be terminated by a later
+            # connect. Not after the ack: until it comes, and when it is lost,
+            # the device may already hold a peer slot for this answer.
             await self._persistence_save(
                 PersistedSession(
                     session_id=sid, tag_id=session.tag_id, device_id=session.device_id, timestamp=time.time()
@@ -673,6 +675,7 @@ class SignalingClient:
 
         if ack.get("error"):
             _LOGGER.warning("Answer to session %s refused: %s", sid, ack["error"])
+            await self._persistence_clear(sid)  # the call never became ours
         else:
             _LOGGER.debug("Answer to session %s acked", sid)
         return ack

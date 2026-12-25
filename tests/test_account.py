@@ -308,6 +308,20 @@ async def test_set_module_state(authenticated_account):
     assert result["status"] == "ok"
 
 
+async def test_open_entrance_asks_the_bridge(authenticated_account):
+    """The app's key names the bridge, which knows the unit it has a session with."""
+    with aioresponses() as m:
+        m.post(SETSTATE_URL, payload={"status": "ok"})
+        await authenticated_account.async_open_entrance(MOCK_HOME_ID, MOCK_BRIDGE_ID, "Europe/Rome")
+
+    [[request]] = m.requests.values()
+    assert request.kwargs["json"]["home"] == {
+        "id": MOCK_HOME_ID,
+        "modules": [{"id": MOCK_BRIDGE_ID, "lock": False}],
+        "timezone": "Europe/Rome",
+    }
+
+
 async def test_set_module_state_api_error(authenticated_account):
     """Test setting state handles API errors."""
     account = authenticated_account

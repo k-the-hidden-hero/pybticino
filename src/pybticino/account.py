@@ -413,6 +413,28 @@ class AsyncAccount:
         _raise_if_refused(result)
         return result
 
+    async def async_open_entrance(self, home_id: str, bridge_id: str, timezone: str | None = None) -> None:
+        """Open the door of the external unit that rings, is in a call or shows its video.
+
+        The key on the app's live video does this. The command names the bridge,
+        and the bridge passes it on to the unit it has a session with, also one
+        that is not among the home's modules. Without a session the cloud
+        accepts the command all the same, and no door opens. A door lock with a
+        module of its own (``BNDL``) opens at any time, with
+        `async_set_module_state`.
+
+        Args:
+            home_id: The ID of the home.
+            bridge_id: The ID of the bridge.
+            timezone: The timezone of the home (e.g., 'Europe/Rome').
+
+        Raises:
+            AuthError: If the cloud rejects the username and password.
+            ApiError: If the API call fails or the cloud refuses the command.
+
+        """
+        await self.async_set_module_state(home_id, bridge_id, {"lock": False}, timezone)
+
     async def async_get_module_configs(
         self,
         home_id: str,

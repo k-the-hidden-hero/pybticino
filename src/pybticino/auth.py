@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import json
 import logging
 import time
 from typing import Any
@@ -280,6 +281,8 @@ class AuthHandler:
             raise ApiError(408, "Token request timed out") from err
         except (aiohttp.ClientError, ValueError) as err:
             raise ApiError(0, f"Token request failed: {err}") from err
+        if not isinstance(token_data, dict):
+            raise ApiError(0, f"Unexpected token response: {type(token_data).__name__}")
 
         _LOGGER.debug(
             "Token response received (expires_in=%s, token_type=%s)",
@@ -303,10 +306,10 @@ class AuthHandler:
 
 async def api_error_from(response: aiohttp.ClientResponse) -> ApiError:
     """Return the `ApiError` for an HTTP error response, with the cloud's message."""
-    text = await response.text()
+    text = await response.text(errors="replace")
     try:
-        error = (await response.json()).get("error")
-    except (aiohttp.ContentTypeError, ValueError, AttributeError):
+        error = json.loads(text).get("error")
+    except (ValueError, AttributeError):
         error = None  # not JSON, or not an object
     if isinstance(error, dict):
         error = error.get("message")

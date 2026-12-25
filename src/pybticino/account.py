@@ -9,6 +9,7 @@ from typing import Any
 import aiohttp
 
 # Import AuthHandler for runtime checks like isinstance
+from ._log import without_link_keys
 from .auth import AuthHandler, api_error_from
 from .const import (
     BASE_URL,
@@ -101,12 +102,10 @@ class AsyncAccount:
         timeout: int = 30,
         base_url: str = BASE_URL,
     ) -> dict[str, Any]:
-        """Make an authenticated asynchronous POST request to the BTicino API.
+        """Make an authenticated POST request, renewing the token once if it is refused.
 
-        This is a helper method that handles fetching a valid access token,
-        constructing headers (including Authorization and User-Agent), and
-        making the POST request using the shared `aiohttp.ClientSession`.
-        It also handles common API error responses.
+        The cloud can refuse a token that has not expired yet. The request had
+        no effect then, so it is safe to send it again.
 
         Args:
             endpoint (str): The API endpoint path (e.g., '/api/homesdata').
@@ -127,7 +126,24 @@ class AsyncAccount:
 
         """
         access_token = await self.auth_handler.get_access_token()
+        try:
+            return await self._async_post(access_token, endpoint, params, json_data, timeout, base_url)
+        except ApiError as err:
+            if not err.token_rejected:
+                raise
+        access_token = await self.auth_handler.get_access_token(rejected_token=access_token)
+        return await self._async_post(access_token, endpoint, params, json_data, timeout, base_url)
 
+    async def _async_post(
+        self,
+        access_token: str,
+        endpoint: str,
+        params: dict[str, Any] | None,
+        json_data: dict[str, Any] | None,
+        timeout: int,
+        base_url: str,
+    ) -> dict[str, Any]:
+        """Make one POST request with the given token."""
         url = base_url + endpoint
         user_agent = build_user_agent(
             app_version=self._app_version,
@@ -171,8 +187,7 @@ class AsyncAccount:
                 if response.status == 204:  # No Content
                     return {}  # Return empty dict for consistency
 
-                # Assuming JSON response for successful calls
-                return await response.json()
+                answer = await response.json()
 
         except TimeoutError as err:
             LOG.debug("Request timed out: POST %s", url)
@@ -180,6 +195,12 @@ class AsyncAccount:
         except (aiohttp.ClientError, ValueError) as err:
             LOG.debug("Request error: POST %s: %s", url, err)
             raise ApiError(0, f"Request error: {err}") from err
+
+        if answer is None:  # an empty body, or null
+            return {}
+        if not isinstance(answer, dict):
+            raise ApiError(0, f"Unexpected answer: {answer!r}")
+        return answer
 
     async def async_update_topology(
         self,
@@ -220,13 +241,13 @@ class AsyncAccount:
 
         # Basic processing similar to pyatmo
         self.raw_data = homes_data  # Store the raw response
-        body = self.raw_data.get("body", {})
-        self.user = body.get("user", {}).get("email")
+        body = self.raw_data.get("body") or {}
+        self.user = (body.get("user") or {}).get("email")
 
         # Clear existing homes before processing new data
         self.homes.clear()
 
-        for home_data in body.get("homes", []):
+        for home_data in body.get("homes") or []:
             home_id = home_data.get("id")
             if not home_id:
                 LOG.warning("Skipping home with missing ID: %s", home_data.get("name"))
@@ -234,7 +255,7 @@ class AsyncAccount:
 
             # Create basic Module objects (can be refined later)
             modules = []
-            for module_data in home_data.get("modules", []):
+            for module_data in home_data.get("modules") or []:
                 mod_id = module_data.get("id")
                 if not mod_id:
                     LOG.warning("Skipping module with missing ID in home %s", home_id)
@@ -340,20 +361,11 @@ class AsyncAccount:
                             indicating the status of the operation.
 
         Raises:
-            ValueError: If the provided `home_id` is not found in `self.homes`.
             AuthError: If the cloud rejects the username and password.
             ApiError: If the API call fails, or if the cloud accepts the
                 request and refuses the command (status code 200).
 
         """
-        # Basic validation
-        if home_id not in self.homes:
-            LOG.error("Home ID %s not found for setting state.", home_id)
-            err_msg = f"Home ID {home_id} not found."
-            raise ValueError(err_msg)
-        # We might not have the module object readily available without processing status first
-        # For now, we proceed without checking module existence in self.homes[home_id].modules
-
         # Construct the module payload part (same logic as original)
         module_payload = {"id": module_id}
         module_payload.update(state)
@@ -421,15 +433,9 @@ class AsyncAccount:
             Raw JSON response from the API.
 
         Raises:
-            ValueError: If the provided `home_id` is not found in `self.homes`.
             AuthError: If the cloud rejects the username and password.
             ApiError: If the API call fails.
         """
-        if home_id not in self.homes:
-            LOG.error("Home ID %s not found for getting module configs.", home_id)
-            err_msg = f"Home ID {home_id} not found."
-            raise ValueError(err_msg)
-
         payload = {
             "module_ids": module_ids,
             "home_id": home_id,
@@ -466,15 +472,9 @@ class AsyncAccount:
             Raw JSON response from the API.
 
         Raises:
-            ValueError: If the provided `home_id` is not found in `self.homes`.
             AuthError: If the cloud rejects the username and password.
             ApiError: If the API call fails.
         """
-        if home_id not in self.homes:
-            LOG.error("Home ID %s not found for setting module configs.", home_id)
-            err_msg = f"Home ID {home_id} not found."
-            raise ValueError(err_msg)
-
         module_payload = {
             "id": module_id,
             "type": module_type,
@@ -635,7 +635,7 @@ class AsyncAccount:
         )
 
         # For now, just return the raw data
-        LOG.debug("Raw events data for home %s: %s", home_id, events_data)
+        LOG.debug("Raw events data for home %s: %s", home_id, without_link_keys(events_data))
         return events_data
 
     async def async_get_turn_servers(self) -> list[dict[str, Any]]:
@@ -675,5 +675,5 @@ def _raise_if_refused(result: dict[str, Any]) -> None:
     (bticino_intercom#57): the request went through, the door stayed shut.
     """
     errors = result.get("errors") or (result.get("body") or {}).get("errors")
-    if errors:
-        raise ApiError(200, f"Command refused: {errors}")
+    if errors or result.get("status", "ok") != "ok":
+        raise ApiError(200, f"Command refused: {errors or result}")

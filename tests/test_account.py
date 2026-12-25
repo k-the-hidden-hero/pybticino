@@ -278,18 +278,6 @@ async def test_set_module_state(authenticated_account):
     assert result["status"] == "ok"
 
 
-async def test_set_module_state_unknown_home(authenticated_account):
-    """Test setting state for unknown home raises ValueError."""
-    account = authenticated_account
-
-    with pytest.raises(ValueError, match="not found"):
-        await account.async_set_module_state(
-            home_id="unknown",
-            module_id=MOCK_LOCK_ID,
-            state={"lock": False},
-        )
-
-
 async def test_set_module_state_api_error(authenticated_account):
     """Test setting state handles API errors."""
     account = authenticated_account

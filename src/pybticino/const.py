@@ -58,6 +58,7 @@ GETCONFIGS_ENDPOINT = "/syncapi/v1/getconfigs"
 SETCONFIGS_ENDPOINT = "/syncapi/v1/setconfigs"
 GETEVENTS_ENDPOINT = "/api/getevents"  # Note: Log shows /%2Fapi%2Fgetevents, using decoded path
 ADD_PUSH_CONTEXT_ENDPOINT = "/api/addpushcontext"
+DROP_PUSH_CONTEXT_ENDPOINT = "/api/droppushcontext"
 
 # Other hosts / WS URLs
 PUSH_WS_URL = "wss://app-ws.netatmo.net/ws/"  # For push notifications (app_camera)

@@ -47,6 +47,7 @@ nav:
     - AuthHandler: api/auth.md
     - AsyncAccount: api/account.md
     - WebsocketClient: api/websocket.md
+    - FcmClient: api/fcm.md
     - SignalingClient: api/signaling.md
     - Session descriptions: api/sdp.md
     - Models: api/models.md

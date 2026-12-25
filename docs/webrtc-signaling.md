@@ -116,6 +116,15 @@ Push WS                    Client (pybticino)         Signaling WS         Devic
    |                             |========= WebRTC media =================== |
 ```
 
+Some bridges send the call offer only to the phones of the account, through Firebase Cloud Messaging: `BDIY`, `BNCX`, `BPAC`, and `BNC1` of hardware version 200. The push WS then brings only the status pushes, such as `BDIY-incoming_call`. `FcmClient` registers as one more phone and receives those offers, in the same shape:
+
+```python
+fcm = FcmClient(account, "My client", on_push, registration=load(), on_registered=save)
+task = asyncio.create_task(fcm.run())
+```
+
+A `BNC1` of another hardware version sends the same offer on both, about 140 ms later through FCM, so compare the `session_id`.
+
 The key difference is that in answer mode:
 
 1. The session identifiers (`session_id`, `tag_id`, `correlation_id`, `device_id`) come from the push WS event's `extra_params`, not from an offer ack

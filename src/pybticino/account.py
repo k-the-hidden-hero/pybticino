@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Any
@@ -12,11 +13,13 @@ import aiohttp
 from ._log import without_link_keys
 from .auth import AuthHandler, api_error_from
 from .const import (
+    ADD_PUSH_CONTEXT_ENDPOINT,
     BASE_URL,
     DEFAULT_ANDROID_VERSION,
     DEFAULT_APP_VERSION,
     DEFAULT_BUILD_NUMBER,
     DEFAULT_DEVICE_INFO,
+    DROP_PUSH_CONTEXT_ENDPOINT,
     GETCONFIGS_ENDPOINT,
     GETEVENTS_ENDPOINT,
     HOMESDATA_ENDPOINT,
@@ -686,6 +689,43 @@ class AsyncAccount:
         ice_servers = result.get("body", result).get("iceServers", [])
         LOG.debug("Got %d ICE servers", len(ice_servers))
         return ice_servers
+
+    async def async_add_push_context(self, device_token: str, device_name: str) -> None:
+        """Have the cloud send the account's pushes to one more Android phone.
+
+        Args:
+            device_token: The FCM token of the phone (see `FcmClient`).
+            device_name: What the cloud calls it.
+
+        Raises:
+            AuthError: If authentication fails.
+            ApiError: If the API request fails.
+
+        """
+        context = {
+            **self._push_context(device_token),
+            "device_version": device_name,
+            "os_version": self._android_version,
+        }
+        await self._async_post_api_request(ADD_PUSH_CONTEXT_ENDPOINT, json_data=context)
+
+    async def async_drop_push_context(self, device_token: str) -> None:
+        """Have the cloud stop sending pushes to a phone.
+
+        Raises:
+            AuthError: If authentication fails.
+            ApiError: If the API request fails.
+
+        """
+        await self._async_post_api_request(DROP_PUSH_CONTEXT_ENDPOINT, json_data=self._push_context(device_token))
+
+    def _push_context(self, device_token: str) -> dict[str, Any]:
+        return {
+            "credentials": json.dumps({"device_token": device_token}),
+            "type": "Android",
+            "app_version": self._build_number,
+            "app_type": "app_camera",
+        }
 
 
 _MODULE_OFFLINE = 2

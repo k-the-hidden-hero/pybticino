@@ -196,6 +196,23 @@ async def test_get_home_status(authenticated_account):
     assert len(modules) == 3
 
 
+async def test_an_offline_bridge_is_reported_as_not_reachable(authenticated_account):
+    """The cloud leaves it out of the modules, and only names it in the errors."""
+    account = authenticated_account
+    with aioresponses() as m:
+        m.post(HOMESDATA_URL, payload=build_homesdata_response())
+        await account.async_update_topology()
+        m.post(
+            HOMESTATUS_URL,
+            payload={
+                "status": "ok",
+                "body": {"home": {"id": MOCK_HOME_ID}, "errors": [{"code": 2, "id": MOCK_BRIDGE_ID}]},
+            },
+        )
+        status = await account.async_get_home_status(MOCK_HOME_ID)
+    assert status["body"]["home"]["modules"] == [{"id": MOCK_BRIDGE_ID, "reachable": False}]
+
+
 async def test_get_home_status_omits_device_types_by_default(authenticated_account):
     """Regression test for issue #54: homestatus payload must NOT filter by default."""
     account = authenticated_account

@@ -135,6 +135,8 @@ async def test_the_system_probes_an_idle_connection(client_name, cloud, auth, pu
     await client.connect()
     sock = client._websocket.transport.get_extra_info("socket")
     assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+    idle = getattr(socket, "TCP_KEEPIDLE", None) or socket.TCP_KEEPALIVE  # macOS has a name of its own
+    assert sock.getsockopt(socket.IPPROTO_TCP, idle) == 60
     assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == 10
     # The server drops clients that send WebSocket pings.
     assert cloud.options["ping_interval"] is None
@@ -149,6 +151,16 @@ async def test_a_refused_token_is_renewed_while_subscribing(client_name, cloud, 
     await client.connect()
     assert [m["access_token"] for m in cloud.received] == ["token-1", "token-2"]
     await client.disconnect()
+
+
+async def test_a_token_refused_on_an_open_signaling_connection_is_renewed(cloud, signaling):
+    """Before an offer, the connection subscribes again: the token may have been cancelled since."""
+    cloud.received.clear()
+    refused = {"type": "ack", "status": "error", "correlation_id": 0, "error": REFUSED_TOKEN}
+    cloud.reply = lambda m: cloud.accept(m) if m["access_token"] == "token-2" else refused
+    await signaling.resubscribe()
+    assert [m["access_token"] for m in cloud.received] == ["token-1", "token-2"]
+    assert signaling.is_connected
 
 
 @pytest.mark.parametrize("client_name", ["push", "signaling"])
@@ -496,6 +508,17 @@ async def test_run_forever_reports_a_wrong_password(cloud, auth, push):
     auth.get_access_token.side_effect = AuthError("wrong password")
     with pytest.raises(AuthError):
         await asyncio.wait_for(push.run_forever(reconnect_delay=0), 1)
+
+
+async def test_connect_leaves_a_running_loop_alone(cloud, push):
+    """It used to replace the connection, and the loop took that for a stop."""
+    loop = asyncio.create_task(push.run_forever(reconnect_delay=3600))
+    await asyncio.sleep(0.05)
+    with pytest.raises(PyBticinoException, match="run_forever"):
+        await push.connect()
+    assert (len(cloud.connections), cloud.open, loop.done()) == (1, 1, False)
+    await push.disconnect()
+    await loop
 
 
 async def test_a_loop_started_again_at_once_is_the_only_one(cloud, push):

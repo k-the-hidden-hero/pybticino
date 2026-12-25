@@ -1,6 +1,6 @@
 """Python library for interacting with the BTicino/Netatmo API."""
 
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 
 from .account import AsyncAccount
 from .auth import AuthHandler
@@ -9,7 +9,10 @@ from .models import Event, Home, Module
 from .signaling import SessionHandler, SignalingClient
 from .websocket import WebsocketClient
 
-__version__ = version("pybticino")
+try:
+    __version__ = version("pybticino")
+except PackageNotFoundError:  # Used from a checkout, without installing it.
+    __version__ = "unknown"
 
 __all__ = [
     "ApiError",

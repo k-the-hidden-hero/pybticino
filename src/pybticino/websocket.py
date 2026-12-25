@@ -215,10 +215,10 @@ class WebsocketClient:
             # Do not set self._is_running = False here
 
     async def resubscribe(self) -> None:
-        """Re-subscribe on the existing connection with a fresh token.
+        """Send another Subscribe message, with the current token, on the open connection.
 
-        Sends a new Subscribe message with a refreshed OAuth token on the
-        current WebSocket connection. The server keeps the subscriptions
+        Kept for older clients, such as the 2.0 releases of the Home Assistant
+        integration. The server keeps the subscriptions
         already made on it, so from then on every push arrives once more,
         until the connection closes. To move to a fresh token without that,
         connect a second client and disconnect this one once it has
@@ -254,6 +254,9 @@ class WebsocketClient:
         that is still open is closed first: left open, it would deliver every
         push a second time.
 
+        Raises when `run_forever()` is active: it makes its own connections,
+        and would take the new one for a stop.
+
         Raises:
             AuthError: If the cloud rejects the username and password.
             ApiError: If a token cannot be obtained.
@@ -262,6 +265,13 @@ class WebsocketClient:
                                 `websockets.exceptions` and `TimeoutError`.
 
         """
+        if not self._run_forever_stop.is_set():
+            err_msg = "run_forever is active and keeps the client connected."
+            raise PyBticinoException(err_msg)
+        await self._connect()
+
+    async def _connect(self) -> None:
+        """Connect as `connect()` describes."""
         async with self._connection_lock:
             if self._websocket:
                 _LOGGER.warning("WebSocket client is already connected. Replacing the connection.")
@@ -352,8 +362,8 @@ class WebsocketClient:
             listener_task_completed_cleanly = False
             try:
                 # Attempt to connect (includes subscription and starting listener)
-                # connect() will raise exceptions on failure
-                await self.connect()
+                # _connect() will raise exceptions on failure
+                await self._connect()
 
                 # If connect succeeds, the listener task is running.
                 # Wait until the listener task completes or is cancelled.

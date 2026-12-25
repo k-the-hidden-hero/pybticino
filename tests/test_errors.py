@@ -187,6 +187,24 @@ async def test_renewed_tokens_are_handed_to_the_callback():
     assert saved[-1]["expires_at"] == pytest.approx(time.time() + 100, abs=5)
 
 
+async def test_the_callback_that_stores_the_tokens_may_ask_for_one():
+    """It would wait for ever if the handler still held the lock."""
+    seen = []
+
+    async def callback(_tokens):
+        seen.append(await handler.get_access_token())
+
+    handler = AuthHandler("user@example.com", "secret", token_callback=callback)
+    with aioresponses() as m:
+        m.post(TOKEN_URL, payload=build_token_response("a1", "r1"))
+        m.post(TOKEN_URL, payload=build_token_response("a2", "r2"))
+        async with asyncio.timeout(1):
+            await handler.authenticate()
+            await handler.get_access_token(rejected_token="a1")
+    await handler.close_session()
+    assert seen == ["a1", "a2"]
+
+
 async def test_a_refused_token_is_renewed_and_the_command_sent_again(account):
     """Pressing "open" must not fail because the cloud dropped a token early."""
     with aioresponses() as m:

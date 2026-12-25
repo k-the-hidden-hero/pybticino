@@ -141,7 +141,10 @@ class AuthHandler:
         _LOGGER.debug("Tokens injected via set_tokens (expires_at=%s)", expires_at)
 
     async def _notify_token_change(self) -> None:
-        """Call the token_callback if one was provided."""
+        """Call the token_callback if one was provided.
+
+        Never with the token lock held: the callback may ask for the token.
+        """
         if self._token_callback and self._access_token and self._refresh_token:
             token_data = {
                 "access_token": self._access_token,
@@ -197,12 +200,18 @@ class AuthHandler:
         async with self._token_lock:
             if (token := self._usable_token(rejected_token)) is not None:
                 return token
-            if self._refresh_token:
-                try:
-                    return await self._refresh_access_token()
-                except PyBticinoException as err:
-                    _LOGGER.warning("Token refresh failed (%s), attempting full authentication.", err)
-            return await self._login()
+            token = await self._renew()
+        await self._notify_token_change()
+        return token
+
+    async def _renew(self) -> str:
+        """Refresh the tokens, or else log in again (caller holds the token lock)."""
+        if self._refresh_token:
+            try:
+                return await self._refresh_access_token()
+            except PyBticinoException as err:
+                _LOGGER.warning("Token refresh failed (%s), attempting full authentication.", err)
+        return await self._login()
 
     def _usable_token(self, rejected_token: str | None) -> str | None:
         """Return the current token, unless it expired or is the refused one."""
@@ -226,6 +235,7 @@ class AuthHandler:
         """
         async with self._token_lock:
             await self._login()
+        await self._notify_token_change()
 
     async def _login(self) -> str:
         """Log in with the username and password (caller holds the token lock)."""
@@ -300,7 +310,6 @@ class AuthHandler:
         self._access_token = access_token
         self._refresh_token = refresh_token
         self._token_expires_at = time.time() + int(expires_in) if expires_in else None
-        await self._notify_token_change()
         return access_token
 
 

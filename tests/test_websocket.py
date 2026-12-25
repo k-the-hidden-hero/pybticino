@@ -282,7 +282,7 @@ async def test_run_forever_connects_and_reconnects():
             client._listener_task = asyncio.create_task(asyncio.Event().wait())
             connected_twice.set()
 
-    with patch.object(client, "connect", side_effect=fake_connect) as connect_mock:
+    with patch.object(client, "_connect", side_effect=fake_connect) as connect_mock:
         run_task = asyncio.create_task(client.run_forever(reconnect_delay=0))
         await asyncio.wait_for(connected_twice.wait(), timeout=2)
         await client.disconnect()
@@ -306,7 +306,7 @@ async def test_disconnect_interrupts_run_forever_reconnect_delay():
         attempted.set()
         raise PyBticinoException("temporary failure")
 
-    with patch.object(client, "connect", side_effect=failing_connect):
+    with patch.object(client, "_connect", side_effect=failing_connect):
         run_task = asyncio.create_task(client.run_forever(reconnect_delay=3600))
         await asyncio.wait_for(attempted.wait(), timeout=2)
         await client.disconnect()

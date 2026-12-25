@@ -288,9 +288,9 @@ class AsyncAccount:
     ) -> dict[str, Any]:
         """Retrieve the current status of modules for a specific home.
 
-        Calls the `/syncapi/v1/homestatus` endpoint. Note that this method
-        currently returns the raw API response dictionary. Further processing
-        to update `Module` objects might be added in the future.
+        Calls the `/syncapi/v1/homestatus` endpoint and returns its answer. The
+        cloud leaves a bridge that is offline out of the modules, and names it
+        in `errors`: it is added to the modules here, as not reachable.
 
         Args:
             home_id (str): The ID of the home for which to retrieve the status.
@@ -327,9 +327,8 @@ class AsyncAccount:
             endpoint=HOMESTATUS_ENDPOINT,
             json_data=payload,
         )
-
-        # For now, just return the raw data
         LOG.debug("Raw status data for home %s: %s", home_id, status_data)
+        _add_offline_modules(status_data)
         return status_data
 
     async def async_set_module_state(
@@ -641,7 +640,7 @@ class AsyncAccount:
     async def async_get_turn_servers(self) -> list[dict[str, Any]]:
         """Fetch TURN/STUN server credentials for WebRTC.
 
-        Makes a POST request to the /turn endpoint using the same headers
+        Makes a POST request to the TURN endpoint using the same headers
         and format as all other API calls (User-Agent, JSON content type).
 
         Returns:
@@ -665,6 +664,18 @@ class AsyncAccount:
         ice_servers = result.get("body", result).get("iceServers", [])
         LOG.debug("Got %d ICE servers", len(ice_servers))
         return ice_servers
+
+
+def _add_offline_modules(status_data: dict[str, Any]) -> None:
+    """Add the modules that are offline to the home's status, as not reachable.
+
+    For an offline bridge the cloud answers ``{"home": {"id": ...}, "errors":
+    [{"code": 2, "id": <bridge>}]}``, with no modules (bticino_intercom#72).
+    """
+    body = status_data.get("body") or {}
+    offline = [{"id": error["id"], "reachable": False} for error in body.get("errors") or [] if error.get("id")]
+    if offline and (home := body.get("home")):
+        home["modules"] = [*(home.get("modules") or []), *offline]
 
 
 def _raise_if_refused(result: dict[str, Any]) -> None:

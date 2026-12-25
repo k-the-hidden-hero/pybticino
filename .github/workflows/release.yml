@@ -6,41 +6,13 @@ on:
       - "v*"
 
 jobs:
-  # ---- Quality gates (same checks as CI) ----
-  lint:
-    name: Ruff lint & format
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/ruff-action@v3
-        with:
-          args: "check"
-      - uses: astral-sh/ruff-action@v3
-        with:
-          args: "format --check"
-
-  tests:
-    name: Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-      - name: Install package and test dependencies
-        run: |
-          pip install --upgrade pip
-          pip install -e ".[test]"
-      - name: Run tests
-        run: pytest tests/ -v --tb=short
+  checks:
+    uses: ./.github/workflows/ci.yaml
 
   # ---- Build ----
   build:
     name: Build package
-    needs: [lint, tests]
+    needs: [checks]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

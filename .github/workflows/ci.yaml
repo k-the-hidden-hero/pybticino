@@ -6,6 +6,8 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+  # The release runs these same checks before it publishes anything.
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -41,7 +43,7 @@ jobs:
       - name: Install bandit
         run: pip install bandit
       - name: Run bandit
-        run: bandit -r src/ -c pyproject.toml || bandit -r src/ -s B101,B105
+        run: bandit -r src/ -c pyproject.toml
 
   tests:
     name: Tests (Python ${{ matrix.python-version }})
@@ -75,11 +77,9 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install dependencies
-        run: |
-          pip install mypy types-requests
-          pip install -e ".[test]"
+        run: pip install mypy -e .
       - name: Run mypy
-        run: mypy src/pybticino || true
+        run: mypy src/pybticino
 
   ci-gate:
     name: CI gate
@@ -88,17 +88,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check results
-        run: |
-          if [[ "${{ needs.lint.result }}" != "success" ]]; then
-            echo "Lint failed"; exit 1
-          fi
-          if [[ "${{ needs.tests.result }}" != "success" ]]; then
-            echo "Tests failed"; exit 1
-          fi
-          if [[ "${{ needs.security.result }}" != "success" ]]; then
-            echo "Security scan failed (warning)"
-          fi
-          if [[ "${{ needs.typecheck.result }}" != "success" ]]; then
-            echo "Type checking failed (warning)"
-          fi
-          echo "All checks passed"
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

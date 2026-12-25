@@ -1,44 +1,25 @@
-# Note: don't use this config for your own repositories. Instead, see
-# "Version control integration" in README.md.
 default_stages: [pre-commit, pre-push]
-exclude: ^(fixtures/)
 
 repos:
+  # Same version as in .github/workflows/ci.yaml: bump the two together.
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.6.5
+    rev: v0.16.7
     hooks:
-      - id: ruff
-        args:
-          - --fix
-          - --ignore=S105,ASYNC109,SLF001
-
-  - repo: https://github.com/psf/black
-    rev: 24.8.0
-    hooks:
-      - id: black
-        language_version: python3
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
 
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.11.2
+    rev: v2.5.0
     hooks:
       - id: mypy
-        name: mypy
-        exclude: tests/
-        additional_dependencies:
-          - types-requests # Changed from types-requests
-
-  - repo: https://github.com/asottile/pyupgrade
-    rev: v3.19.1
-    hooks:
-      - id: pyupgrade
-        args: [--py313-plus]
+        files: ^src/
+        additional_dependencies: [aiohttp, websockets]
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0 # Use the ref you want to point at
+    rev: v5.0.0
     hooks:
       - id: check-ast
-      # - id: no-commit-to-branch
-      #   args: [--branch, main] # Changed from master/devel
       - id: forbid-new-submodules
       - id: check-merge-conflict
       - id: detect-private-key

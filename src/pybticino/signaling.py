@@ -264,6 +264,8 @@ class SignalingClient:
                 try:
                     message = json.loads(message_raw)
                     _LOGGER.debug("Signaling received: %s", message)
+                    if message.get("type") == "ack" and self._websocket is not ws:
+                        continue  # What it answers was given up with this connection.
                     await self._handle_message(message)
                 except json.JSONDecodeError:
                     _LOGGER.warning("Non-JSON signaling message: %s", message_raw)

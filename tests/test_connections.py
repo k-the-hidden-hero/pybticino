@@ -447,8 +447,14 @@ async def test_a_connection_that_closes_while_a_callback_runs_is_replaced(cloud,
     signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
     await cloud.send(session_id="ring", data={"type": "rescind"})
     asyncio.get_running_loop().call_later(0.5, busy.set)
-    await cloud.connections[-1].close()
+    closing = asyncio.create_task(cloud.connections[-1].close())
+    for _ in range(1000):
+        if signaling._websocket.state is not websockets.State.OPEN:
+            break
+        await asyncio.sleep(0)
+    assert signaling._websocket.state is websockets.State.CLOSING
     await signaling.ensure_ready(timeout=1)
+    await closing
     assert signaling.is_connected
     assert cloud.open == 1
 
@@ -466,6 +472,26 @@ async def test_an_offer_of_a_dead_connection_fails_with_it(cloud, signaling):
     with pytest.raises(PyBticinoException, match="before the ack"):
         await asyncio.wait_for(offer, 0.5)
     busy.set()
+
+
+async def test_an_ack_of_a_replaced_connection_is_not_for_the_next_offer(cloud, signaling):
+    """It waits behind a slow callback, and is read when the new connection is up."""
+    busy = asyncio.Event()
+    signaling._on_event = lambda *_: busy.wait()
+    signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
+    await cloud.send(session_id="ring", data={"type": "rescind"})
+    await cloud.send(type="ack", session_id="old", tag_id="old", correlation_id=None)
+    cloud.reply = lambda message: Cloud.accept(message) if message["action"].lower() == "subscribe" else None
+    signaling._is_connected = False
+    await signaling.ensure_connected()
+
+    offer = asyncio.create_task(signaling.send_offer(BRIDGE, "sdp", "x"))
+    await asyncio.sleep(0.05)
+    busy.set()
+    await asyncio.sleep(0.05)
+    assert not offer.done()
+    await cloud.send(type="ack", session_id="new", tag_id="new", correlation_id=None)
+    assert await asyncio.wait_for(offer, 1) == "new"
 
 
 async def test_reconnecting_keeps_a_ringing_call(cloud, signaling):

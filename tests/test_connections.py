@@ -440,6 +440,19 @@ async def test_waiting_for_an_ack_inside_a_callback_fails_at_once(cloud, signali
     assert signaling.is_connected
 
 
+async def test_a_connection_that_closes_while_a_callback_runs_is_replaced(cloud, signaling):
+    """The listener is busy, so nobody has noticed yet that the server is leaving."""
+    busy = asyncio.Event()
+    signaling._on_event = lambda *_: busy.wait()
+    signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
+    await cloud.send(session_id="ring", data={"type": "rescind"})
+    asyncio.get_running_loop().call_later(0.5, busy.set)
+    await cloud.connections[-1].close()
+    await signaling.ensure_ready(timeout=1)
+    assert signaling.is_connected
+    assert cloud.open == 1
+
+
 async def test_reconnecting_keeps_a_ringing_call(cloud, signaling):
     """The socket can be closed for a moment before its listener notices."""
     signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
@@ -490,9 +503,29 @@ async def test_a_cancelled_disconnect_stays_cancelled(client_name, cloud, auth, 
     with pytest.raises(asyncio.CancelledError):
         await stopping
     assert not went_on
-    listener.cancel()
     await asyncio.wait({slow, listener})
-    client._listener_task = None
+    assert cloud.open == 0
+
+
+@pytest.mark.parametrize("client_name", ["push", "signaling"])
+async def test_a_callback_can_disconnect(client_name, cloud, auth):
+    """It runs in the listener, which cannot wait for its own end."""
+    went_on = asyncio.Event()
+
+    async def stop(*_):
+        await client.disconnect()
+        went_on.set()
+
+    client = WebsocketClient(auth, stop) if client_name == "push" else SignalingClient(auth, on_event=stop)
+    await client.connect()
+    listener = client._listener_task
+    if client_name == "signaling":
+        client.set_session_from_push("ring", "tag", "1", BRIDGE)
+    await cloud.send(session_id="ring", data={"type": "terminate"})
+    await asyncio.wait_for(went_on.wait(), 1)
+    await asyncio.wait({listener}, timeout=1)
+    assert listener.done()
+    assert cloud.open == 0
 
 
 async def _slow_to_cancel():

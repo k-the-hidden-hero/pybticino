@@ -2,11 +2,13 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 import socket
 import ssl
 from typing import Any
 
 import websockets
+from websockets.protocol import State
 
 from .auth import AuthHandler
 from .exceptions import PyBticinoException
@@ -47,6 +49,23 @@ async def open_websocket(url: str) -> websockets.ClientConnection:
     )
     _enable_keepalive(connection.transport.get_extra_info("socket"))
     return connection
+
+
+async def close_websocket(listener: asyncio.Task[None] | None, ws: websockets.ClientConnection | None) -> None:
+    """Stop the listener of a connection and close its socket.
+
+    The socket is closed also when the calling task is cancelled meanwhile. A
+    callback that disconnects runs in the listener itself, which must not wait
+    for its own end: the closed socket ends it.
+    """
+    try:
+        if listener and not listener.done() and listener is not asyncio.current_task():
+            listener.cancel()
+            await asyncio.wait({listener})  # raises only if this task is cancelled
+    finally:
+        if ws and ws.state != State.CLOSED:
+            with suppress(websockets.exceptions.WebSocketException):
+                await ws.close()
 
 
 def _enable_keepalive(sock: socket.socket) -> None:

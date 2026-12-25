@@ -666,14 +666,23 @@ class AsyncAccount:
         return ice_servers
 
 
+_MODULE_OFFLINE = 2
+
+
 def _add_offline_modules(status_data: dict[str, Any]) -> None:
     """Add the modules that are offline to the home's status, as not reachable.
 
     For an offline bridge the cloud answers ``{"home": {"id": ...}, "errors":
     [{"code": 2, "id": <bridge>}]}``, with no modules (bticino_intercom#72).
+    What its other codes mean is not known, so they are left alone.
     """
     body = status_data.get("body") or {}
-    offline = [{"id": error["id"], "reachable": False} for error in body.get("errors") or [] if error.get("id")]
+    errors = body.get("errors")
+    offline = [
+        {"id": error["id"], "reachable": False}
+        for error in (errors if isinstance(errors, list) else [])
+        if isinstance(error, dict) and error.get("code") == _MODULE_OFFLINE and error.get("id")
+    ]
     if offline and (home := body.get("home")):
         home["modules"] = [*(home.get("modules") or []), *offline]
 

@@ -177,18 +177,19 @@ async def test_renewed_tokens_are_handed_to_the_callback():
 
     handler = AuthHandler("user@example.com", "secret", token_callback=callback)
     with aioresponses() as m:
-        m.post(TOKEN_URL, payload=build_token_response("a1", "r1", expires_in=100))
+        m.post(TOKEN_URL, payload=build_token_response("a1", "r1", expires_in=300))
         await handler.authenticate()
         handler._token_expires_at = 1
-        m.post(TOKEN_URL, payload=build_token_response("a2", "r2", expires_in=100))
+        m.post(TOKEN_URL, payload=build_token_response("a2", "r2", expires_in=300))
         await handler.get_access_token()
     await handler.close_session()
     assert [(t["access_token"], t["refresh_token"]) for t in saved] == [("a1", "r1"), ("a2", "r2")]
-    assert saved[-1]["expires_at"] == pytest.approx(time.time() + 100, abs=5)
+    assert saved[-1]["expires_at"] == pytest.approx(time.time() + 300, abs=5)
 
 
-async def test_the_callback_that_stores_the_tokens_may_ask_for_one():
-    """It would wait for ever if the handler still held the lock."""
+@pytest.mark.parametrize("expires_in", [3600, 30, None])
+async def test_the_callback_that_stores_the_tokens_may_ask_for_one(expires_in):
+    """It would wait for ever if the handler still held the lock, or renew a short token without end."""
     seen = []
 
     async def callback(_tokens):
@@ -196,8 +197,8 @@ async def test_the_callback_that_stores_the_tokens_may_ask_for_one():
 
     handler = AuthHandler("user@example.com", "secret", token_callback=callback)
     with aioresponses() as m:
-        m.post(TOKEN_URL, payload=build_token_response("a1", "r1"))
-        m.post(TOKEN_URL, payload=build_token_response("a2", "r2"))
+        m.post(TOKEN_URL, payload=build_token_response("a1", "r1", expires_in=expires_in))
+        m.post(TOKEN_URL, payload=build_token_response("a2", "r2", expires_in=expires_in))
         async with asyncio.timeout(1):
             await handler.authenticate()
             await handler.get_access_token(rejected_token="a1")

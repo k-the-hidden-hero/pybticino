@@ -10,7 +10,7 @@ from typing import Any
 import websockets
 from websockets.protocol import State  # Added for state checking
 
-from ._connection import open_websocket, subscribe
+from ._connection import close_websocket, open_websocket, subscribe
 from ._log import without_link_keys
 from .auth import AuthHandler
 from .const import DEFAULT_APP_VERSION, DEFAULT_PLATFORM, PUSH_WS_URL
@@ -316,19 +316,10 @@ class WebsocketClient:
         """Stop the listener and close the socket (caller holds the lock)."""
         self._is_running = False  # Signal intent to stop
 
-        if self._listener_task and not self._listener_task.done():
-            self._listener_task.cancel()
-            await asyncio.wait({self._listener_task})  # raises only if this task is cancelled
-        self._listener_task = None
-
-        ws = self._websocket  # Keep a local reference
-        self._websocket = None  # Clear instance reference immediately
-        if ws and ws.state != State.CLOSED:
-            try:
-                await ws.close()
-                _LOGGER.info("WebSocket connection closed.")
-            except websockets.exceptions.WebSocketException as e:
-                _LOGGER.warning("Error closing WebSocket connection: %s", e)
+        listener, self._listener_task = self._listener_task, None
+        ws, self._websocket = self._websocket, None
+        await close_websocket(listener, ws)
+        _LOGGER.info("WebSocket connection closed.")
 
     async def run_forever(self, reconnect_delay: int = 30) -> None:
         """Connect and maintain the WebSocket connection indefinitely.

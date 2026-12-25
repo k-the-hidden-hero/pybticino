@@ -21,6 +21,8 @@ from .exceptions import ApiError, AuthError, PyBticinoException
 
 _LOGGER = logging.getLogger(__name__)
 
+_MIN_TOKEN_LIFETIME = 120  # seconds
+
 
 class AuthHandler:
     """Handles asynchronous authentication and token management for the BTicino API.
@@ -143,7 +145,9 @@ class AuthHandler:
     async def _notify_token_change(self) -> None:
         """Call the token_callback if one was provided.
 
-        Never with the token lock held: the callback may ask for the token.
+        Never with the token lock held: the callback may ask for the token. Two
+        calls can overlap when the first is slow, the later one with the newer
+        tokens.
         """
         if self._token_callback and self._access_token and self._refresh_token:
             token_data = {
@@ -309,7 +313,8 @@ class AuthHandler:
             _LOGGER.warning("No 'expires_in' found in token response.")
         self._access_token = access_token
         self._refresh_token = refresh_token
-        self._token_expires_at = time.time() + int(expires_in) if expires_in else None
+        # A shorter life would count as over at once, and renew the token without end.
+        self._token_expires_at = time.time() + max(int(expires_in or 0), _MIN_TOKEN_LIFETIME)
         return access_token
 
 

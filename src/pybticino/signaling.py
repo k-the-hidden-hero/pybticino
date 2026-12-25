@@ -29,7 +29,7 @@ from typing import Any
 import websockets
 from websockets.protocol import State
 
-from ._connection import open_websocket, refusal, subscribe
+from ._connection import close_websocket, open_websocket, refusal, subscribe
 from .auth import AuthHandler
 from .const import RTC_WS_URL
 from .exceptions import ApiError, AuthError, PyBticinoException
@@ -205,18 +205,8 @@ class SignalingClient:
 
             self._fail_pending("Signaling disconnected before the ack")
 
-            # Cancel listener
-            if self._listener_task and not self._listener_task.done():
-                self._listener_task.cancel()
-                await asyncio.wait({self._listener_task})  # raises only if this task is cancelled
-            self._listener_task = None
-
-            # Close WS
-            ws = self._websocket
-            self._websocket = None
-            if ws and ws.state != State.CLOSED:
-                with suppress(websockets.exceptions.WebSocketException):
-                    await ws.close()
+            listener, self._listener_task = self._listener_task, None
+            ws, self._websocket = self._websocket, None
 
             # Clear session state
             self._sessions.clear()
@@ -226,6 +216,7 @@ class SignalingClient:
             self._correlation_id = None
             self._device_id = None
 
+            await close_websocket(listener, ws)
             _LOGGER.info("Signaling client disconnected")
 
     def _fail_pending(self, reason: str) -> None:
@@ -523,6 +514,7 @@ class SignalingClient:
             await ws.send(_subscribe_message(access_token))
             return await asyncio.wait_for(ack_future, timeout=timeout)
         except websockets.exceptions.ConnectionClosed as e:
+            self._is_connected = False  # The listener may be busy, and not know yet.
             err_msg = "Signaling WS closed while resubscribing"
             raise PyBticinoException(err_msg) from e
         except TimeoutError as e:

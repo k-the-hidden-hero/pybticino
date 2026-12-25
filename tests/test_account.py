@@ -213,6 +213,19 @@ async def test_an_offline_bridge_is_reported_as_not_reachable(authenticated_acco
     assert status["body"]["home"]["modules"] == [{"id": MOCK_BRIDGE_ID, "reachable": False}]
 
 
+@pytest.mark.parametrize("errors", [["odd"], {"code": 2}, "odd", [{"code": 5, "id": MOCK_LOCK_ID}], [{"code": 2}]])
+async def test_other_errors_leave_the_home_status_alone(authenticated_account, errors):
+    """Only one code is known to mean offline."""
+    account = authenticated_account
+    answer = build_homestatus_response()
+    answer["body"]["errors"] = errors
+    with aioresponses() as m:
+        m.post(HOMESDATA_URL, payload=build_homesdata_response())
+        await account.async_update_topology()
+        m.post(HOMESTATUS_URL, payload=answer)
+        assert await account.async_get_home_status(MOCK_HOME_ID) == answer
+
+
 async def test_get_home_status_omits_device_types_by_default(authenticated_account):
     """Regression test for issue #54: homestatus payload must NOT filter by default."""
     account = authenticated_account

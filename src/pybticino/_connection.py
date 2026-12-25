@@ -12,8 +12,16 @@ from .auth import AuthHandler
 from .exceptions import PyBticinoException
 
 # A dead connection is noticed after about two minutes: one of silence, then
-# six unanswered probes. TCP_KEEPALIVE is what macOS calls TCP_KEEPIDLE.
-_KEEPALIVE_OPTIONS = (("TCP_KEEPIDLE", 60), ("TCP_KEEPALIVE", 60), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 6))
+# six unanswered probes. TCP_KEEPALIVE is what macOS calls TCP_KEEPIDLE. Linux
+# sends no probes while data waits to be acknowledged, and can go on for 15
+# minutes then: TCP_USER_TIMEOUT, in milliseconds, is its limit for that.
+_KEEPALIVE_OPTIONS = (
+    ("TCP_KEEPIDLE", 60),
+    ("TCP_KEEPALIVE", 60),
+    ("TCP_KEEPINTVL", 10),
+    ("TCP_KEEPCNT", 6),
+    ("TCP_USER_TIMEOUT", 120_000),
+)
 
 _TOKEN_ERROR_CODES = (2, 3)  # invalid access token, access token expired
 

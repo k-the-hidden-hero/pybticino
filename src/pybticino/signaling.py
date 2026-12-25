@@ -191,7 +191,7 @@ class SignalingClient:
                 self._listener_task = None
                 if isinstance(e, AuthError | ApiError) or not isinstance(e, Exception):
                     raise  # typed errors as they are, and cancellation
-                err_msg = f"Signaling connection failed: {e}"
+                err_msg = f"Signaling connection failed: {str(e) or type(e).__name__}"
                 raise PyBticinoException(err_msg) from e
 
     async def disconnect(self) -> None:
@@ -208,8 +208,7 @@ class SignalingClient:
             # Cancel listener
             if self._listener_task and not self._listener_task.done():
                 self._listener_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await self._listener_task
+                await asyncio.wait({self._listener_task})  # raises only if this task is cancelled
             self._listener_task = None
 
             # Close WS
@@ -435,14 +434,14 @@ class SignalingClient:
         """Return the correlation id of the pending offer this ack answers.
 
         An ack that echoes a pending offer's correlation id answers that offer.
-        Otherwise only an ack carrying a session id can be an offer ack: the
-        resubscribe ack sent before every offer has none, and taking it for the
-        offer's ack completes the offer with an empty session id.
+        Otherwise only an ack carrying the id of a new session can be an offer
+        ack. The resubscribe ack sent before every offer has none, and the late
+        ack of an answer names the call it answered.
         """
         corr = ack.get("correlation_id")
         if corr is not None and str(corr) in self._pending_acks:
             return str(corr)
-        if not ack.get("session_id"):
+        if not ack.get("session_id") or ack["session_id"] in self._sessions:
             return None
         return next((cid for cid, fut in self._pending_acks.items() if not fut.done()), None)
 
@@ -469,6 +468,15 @@ class SignalingClient:
             err_msg = "Signaling WS closed while sending"
             raise PyBticinoException(err_msg) from e
 
+    def _check_can_wait(self) -> None:
+        """Refuse to wait for an ack inside a callback, where none can arrive.
+
+        The listener reads the acks, and it waits for the callback to return.
+        """
+        if asyncio.current_task() is self._listener_task:
+            err_msg = "Cannot wait for an ack inside a callback: start a task for it"
+            raise PyBticinoException(err_msg)
+
     async def resubscribe(self, timeout: float = 10.0) -> None:
         """Re-subscribe on the existing connection with a fresh token and wait for ack.
 
@@ -492,6 +500,7 @@ class SignalingClient:
                 subscription, if the connection closes, or if waiting times out.
 
         """
+        self._check_can_wait()
         async with self._resubscribe_lock:
             if not self._websocket or not self._is_connected:
                 raise PyBticinoException("Cannot resubscribe: no active signaling connection")
@@ -532,8 +541,36 @@ class SignalingClient:
             return
         _LOGGER.info("Signaling not connected, reconnecting...")
         if self._is_connected:
-            await self.disconnect()
+            # Closed, and the listener has not noticed yet. disconnect() would
+            # also forget the sessions, and with them a call that is ringing.
+            self._is_connected = False
+            self._fail_pending("Signaling socket closed before the ack")
         await self.connect()
+
+    async def ensure_ready(self, timeout: float = 10.0) -> None:
+        """Ensure that somebody answers on the signaling WS, with a good token.
+
+        A connection can look open and be dead, or hold a token the cloud no
+        longer takes. Call this before a message whose loss matters: an offer,
+        an answer, or the terminate that rejects a call.
+
+        Args:
+            timeout: Maximum seconds to wait for a sign of life on the
+                connection already open.
+
+        Raises:
+            AuthError: If the cloud rejects the username and password.
+            ApiError: If a token cannot be obtained.
+            PyBticinoException: If there is no working connection.
+
+        """
+        await self.ensure_connected()
+        try:
+            await self.resubscribe(timeout)
+        except PyBticinoException:
+            if self._is_connected:
+                raise
+            await self.ensure_connected()  # It was dead: this opens a new one.
 
     async def send_offer(
         self,
@@ -563,6 +600,7 @@ class SignalingClient:
                 session it opened.
 
         """
+        self._check_can_wait()
         correlation_id = str(next(self._correlation_ids))
         self._device_id = device_id
         self._correlation_id = correlation_id
@@ -656,6 +694,8 @@ class SignalingClient:
                 the ack does not arrive within the timeout.
 
         """
+        if wait_for_ack:
+            self._check_can_wait()
         resolved = self._resolve_session(session_id)
         if resolved is None:
             raise PyBticinoException("No active session to send answer to")
@@ -774,6 +814,8 @@ class SignalingClient:
                 within the timeout.
 
         """
+        if wait_for_ack:
+            self._check_can_wait()
         resolved = self._resolve_session(session_id)
         if resolved is None:
             raise PyBticinoException("No active session to send a player command to")

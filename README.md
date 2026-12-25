@@ -81,7 +81,8 @@ async def main():
     ws = WebsocketClient(auth, on_message)
 
     try:
-        # Reconnects by itself. To do that yourself, use ws.connect() and
+        # Reconnects by itself, and raises AuthError when the password no
+        # longer works. To reconnect yourself, use ws.connect() and
         # await ws.get_listener_task(), which ends when the connection does.
         await ws.run_forever(reconnect_delay=30)
     finally:

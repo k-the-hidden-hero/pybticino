@@ -289,7 +289,7 @@ async def test_run_forever_connects_and_reconnects():
         await asyncio.wait_for(run_task, timeout=2)
 
     assert connect_mock.await_count == 2
-    assert client._run_forever_active is False
+    assert client._run_forever_stop.is_set()
 
 
 async def test_disconnect_interrupts_run_forever_reconnect_delay():
@@ -312,4 +312,4 @@ async def test_disconnect_interrupts_run_forever_reconnect_delay():
         await client.disconnect()
         await asyncio.wait_for(run_task, timeout=2)
 
-    assert client._run_forever_active is False
+    assert client._run_forever_stop.is_set()

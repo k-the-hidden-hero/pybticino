@@ -485,6 +485,8 @@ signaling = SignalingClient(
 
 All callbacks are optional and async (`async def`). `on_event` receives the `terminate` and `rescind` events.
 
+The client reads the next message only after a callback returns. A method that waits for an ack (`resubscribe`, `ensure_ready`, `send_offer`, and `send_answer` or `send_player` with `wait_for_ack=True`) therefore raises inside a callback: start a task for it.
+
 One client carries every session of the account. To keep them apart, give each one its own `SessionHandler(on_answer, on_candidate, on_event)`, as the `handler` of `send_offer()` or `send_answer()`. The callbacks above get the messages of the sessions that have none.
 
 #### Methods
@@ -502,6 +504,7 @@ One client carries every session of the account. To keep them apart, give each o
 | `mark_session_ended(session_id)` | Let the client forget an incoming call that ended with a push |
 | `resubscribe()` | Send the current OAuth token on the existing connection, renewing it if the cloud refuses it. A connection that does not answer is dropped |
 | `ensure_connected()` | Ensure the signaling WS is connected, reconnecting if needed |
+| `ensure_ready()` | Also check that the other side answers and takes the token. For a message whose loss matters, such as the terminate that rejects a call |
 
 The client keeps `tag_id`, `correlation_id` and `device_id` per session, so a
 caller holding several sessions (one per camera, for instance) can address one

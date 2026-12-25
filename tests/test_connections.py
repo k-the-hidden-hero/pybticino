@@ -10,7 +10,15 @@ import pytest
 import websockets
 from websockets.asyncio.server import serve
 
-from pybticino import ApiError, AuthHandler, PyBticinoException, SessionHandler, SignalingClient, WebsocketClient
+from pybticino import (
+    ApiError,
+    AuthError,
+    AuthHandler,
+    PyBticinoException,
+    SessionHandler,
+    SignalingClient,
+    WebsocketClient,
+)
 
 BRIDGE = "00:03:50:aa:bb:cc"
 REFUSED_TOKEN = {"code": 2, "message": "Invalid access_token"}
@@ -373,6 +381,193 @@ async def test_a_refusal_nobody_waits_for_is_logged(cloud, signaling, caplog):
     """A refused candidate used to leave no trace."""
     await cloud.send(type="ack", correlation_id="7", error={"code": 13, "message": "candidate before answer"})
     assert "candidate before answer" in caplog.text
+
+
+async def test_a_late_ack_of_a_known_session_opens_no_other_one(cloud, signaling):
+    """Closing a live view would hang up the call the ack belongs to."""
+    signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
+    cloud.reply = lambda m: None
+    offer = asyncio.create_task(signaling.send_offer(BRIDGE, "sdp", "x"))
+    await asyncio.sleep(0.05)
+    await cloud.send(type="ack", session_id="ring", tag_id="tag", correlation_id="1")
+    assert not offer.done()
+    await cloud.send(**cloud.accept(cloud.sent("offer")[0]))
+    assert await offer == "session-x"
+
+
+async def test_an_offer_given_up_is_forgotten_with_its_connection(cloud, signaling):
+    """Its ack can only arrive on the connection it was sent on."""
+    cloud.reply = lambda m: None
+    offer = asyncio.create_task(signaling.send_offer(BRIDGE, "sdp", "x"))
+    await asyncio.sleep(0.05)
+    offer.cancel()
+    await cloud.connections[-1].close()
+    await asyncio.sleep(0.05)
+    assert signaling._offered_sessions == {}
+
+
+async def test_waiting_for_an_ack_inside_a_callback_fails_at_once(cloud, signaling):
+    """The callback holds up the listener, which is what would read the ack."""
+    raised = []
+
+    async def on_event(*_):
+        for wait in (
+            signaling.resubscribe(),
+            signaling.send_offer(BRIDGE, "sdp"),
+            signaling.send_answer("sdp", "ring"),
+            signaling.send_player("unmute", "ring"),
+        ):
+            with pytest.raises(PyBticinoException, match="callback") as err:
+                await wait
+            raised.append(err.value)
+
+    signaling._on_event = on_event
+    signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
+    await cloud.send(session_id="ring", data={"type": "terminate"})
+    assert len(raised) == 4
+    assert signaling.is_connected
+
+
+async def test_reconnecting_keeps_a_ringing_call(cloud, signaling):
+    """The socket can be closed for a moment before its listener notices."""
+    signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
+    with patch.object(signaling, "_websocket", SimpleNamespace(state=websockets.State.CLOSED)):
+        await signaling.ensure_connected()
+        await signaling.send_answer("sdp", "ring", wait_for_ack=False)
+    await asyncio.sleep(0.05)
+    assert [m["session_id"] for m in cloud.sent("answer")] == ["ring"]
+
+
+async def test_a_connection_that_only_looks_open_is_replaced_before_use(cloud, signaling):
+    """A message whose loss matters must not go out on a dead connection."""
+    signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
+    silent = cloud.connections[-1]
+    accept, cloud.reply = cloud.reply, lambda m: None if len(cloud.connections) == 1 else accept(m)
+    await signaling.ensure_ready(timeout=0.05)
+    await signaling.send_terminate("ring")
+    await asyncio.sleep(0.05)
+    assert cloud.connections[-1] is not silent
+    assert [m["session_id"] for m in cloud.sent("terminate")] == ["ring"]
+
+
+async def test_a_refused_subscription_is_not_a_dead_connection(cloud, signaling):
+    """The caller learns that the cloud refused, and no second connection opens."""
+    cloud.reply = lambda m: {"type": "ack", "correlation_id": 0, "error": {"code": 9, "message": "no"}}
+    with pytest.raises(PyBticinoException, match="no"):
+        await signaling.ensure_ready()
+    assert len(cloud.connections) == 1
+
+
+@pytest.mark.parametrize("client_name", ["push", "signaling"])
+async def test_a_cancelled_disconnect_stays_cancelled(client_name, cloud, auth, push):
+    """Whoever is told to stop must not carry on."""
+    client = push if client_name == "push" else SignalingClient(auth)
+    await client.connect()
+    went_on = []
+
+    async def stop():
+        await client.disconnect()
+        went_on.append(True)
+
+    slow = asyncio.create_task(_slow_to_cancel())
+    await asyncio.sleep(0)
+    listener, client._listener_task = client._listener_task, slow
+    stopping = asyncio.create_task(stop())
+    await asyncio.sleep(0.01)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    assert not went_on
+    listener.cancel()
+    await asyncio.wait({slow, listener})
+    client._listener_task = None
+
+
+async def _slow_to_cancel():
+    try:
+        await asyncio.sleep(60)
+    except asyncio.CancelledError:
+        await asyncio.sleep(0.05)
+        raise
+
+
+async def test_run_forever_reports_a_wrong_password(cloud, auth, push):
+    """Trying it again every 30 seconds helps nobody, and may lock the account."""
+    auth.get_access_token.side_effect = AuthError("wrong password")
+    with pytest.raises(AuthError):
+        await asyncio.wait_for(push.run_forever(reconnect_delay=0), 1)
+
+
+async def test_a_loop_started_again_at_once_is_the_only_one(cloud, push):
+    """Two loops would close each other's connection, for ever."""
+    first = asyncio.create_task(push.run_forever(reconnect_delay=3600))
+    await asyncio.sleep(0.05)
+    await cloud.connections[-1].close()  # now it waits to reconnect
+    await asyncio.sleep(0.05)
+
+    async def restart():
+        await push.disconnect()
+        await push.run_forever(reconnect_delay=3600)
+
+    second = asyncio.create_task(restart())
+    await asyncio.sleep(0.05)
+    assert first.done()
+    assert not second.done()
+    assert (len(cloud.connections), cloud.open) == (2, 1)
+    await push.disconnect()
+    await second
+
+
+async def test_a_refusal_of_another_message_does_not_complete_a_subscription(cloud, signaling):
+    """The connection would look alive without the token having been accepted."""
+    cloud.reply = lambda m: None
+    subscribing = asyncio.create_task(signaling.resubscribe())
+    await asyncio.sleep(0.05)
+    await cloud.send(type="ack", correlation_id="7", error={"code": 13, "message": "candidate before answer"})
+    assert not subscribing.done()
+    await cloud.send(type="ack", status="ok", correlation_id=0)
+    await subscribing
+
+
+async def test_an_offer_refused_by_name_opens_no_session(cloud, signaling):
+    """Closing it would send the device a session that never was."""
+    refused = {"type": "ack", "session_id": "no-session", "error": {"code": 9, "message": "busy"}}
+    cloud.reply = lambda m: {**refused, "correlation_id": m["correlation_id"]}
+    with pytest.raises(PyBticinoException, match="busy"):
+        await signaling.send_offer(BRIDGE, "sdp")
+    assert signaling._sessions == {}
+
+
+async def test_an_ack_for_another_message_does_not_complete_an_answer(cloud, signaling):
+    """Candidates sent before the device accepted the answer are refused."""
+    signaling.set_session_from_push("ring", "tag", "1", BRIDGE)
+    cloud.reply = lambda m: None
+    answer = asyncio.create_task(signaling.send_answer("sdp", "ring"))
+    await asyncio.sleep(0.05)
+    await cloud.send(type="ack", session_id="ring", tag_id="tag", correlation_id="2")
+    assert not answer.done()
+    await cloud.send(type="ack", session_id="ring", tag_id="tag", correlation_id="1")
+    assert (await answer)["correlation_id"] == "1"
+
+
+async def test_a_silent_server_is_named_as_the_cause(cloud, auth):
+    """ "Signaling connection failed: " and nothing more helps nobody."""
+    with (
+        patch("pybticino.signaling.open_websocket", AsyncMock(side_effect=TimeoutError())),
+        pytest.raises(PyBticinoException, match="TimeoutError"),
+    ):
+        await SignalingClient(auth).connect()
+
+
+async def test_the_photo_links_in_a_push_are_not_logged(cloud, push, caplog):
+    """They open without a login, and debug logs end up in public issues."""
+    caplog.set_level("DEBUG", logger="pybticino")
+    await push.connect()
+    link = "https://blob.example.com/a.jpg?sig=secret"
+    await cloud.send(push_type="BNC1-incoming_call", extra_params={"snapshot_url": link})
+    assert push.received[0]["extra_params"]["snapshot_url"] == link
+    assert "blob.example.com/a.jpg" in caplog.text
+    assert "secret" not in caplog.text
 
 
 def test_keepalive_skips_what_the_system_lacks():

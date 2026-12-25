@@ -11,6 +11,7 @@ import websockets
 from websockets.protocol import State  # Added for state checking
 
 from ._connection import open_websocket, subscribe
+from ._log import without_link_keys
 from .auth import AuthHandler
 from .const import DEFAULT_APP_VERSION, DEFAULT_PLATFORM, PUSH_WS_URL
 from .exceptions import ApiError, AuthError, PyBticinoException
@@ -78,8 +79,10 @@ class WebsocketClient:
         self._websocket: websockets.ClientConnection | None = None  # Updated type hint
         self._listener_task: asyncio.Task | None = None
         self._is_running = False
-        self._run_forever_active = False
+        # One per run_forever() call, so that a stopped loop never takes the
+        # start of the next one for its own. Set: no loop is running.
         self._run_forever_stop = asyncio.Event()
+        self._run_forever_stop.set()
         self._connection_lock = asyncio.Lock()  # Lock to prevent concurrent connect/disconnect
 
     def get_listener_task(self) -> asyncio.Task | None:
@@ -162,17 +165,10 @@ class WebsocketClient:
         try:
             _LOGGER.debug("_listen: Entering async for message loop...")
             async for message_raw in self._websocket:
-                _LOGGER.debug(
-                    "Raw message received from websocket: %s",
-                    message_raw,
-                )  # ADDED LOG
                 # Inner try/except handles errors *during* processing of a single message
                 try:
                     message = json.loads(message_raw)
-                    _LOGGER.debug(
-                        "Successfully parsed JSON message: %s",
-                        message,
-                    )  # MODIFIED LOG
+                    _LOGGER.debug("Push received: %s", without_link_keys(message))
                     # Process the message - Call the user-provided callback
                     # We assume the callback handles different message types if needed
                     await self._message_callback(message)
@@ -282,7 +278,7 @@ class WebsocketClient:
                 await self._close_connection()
                 if isinstance(err, AuthError | ApiError) or not isinstance(err, Exception):
                     raise  # typed errors as they are, and cancellation
-                err_msg = f"WebSocket connection/subscription failed: {err}"
+                err_msg = f"WebSocket connection/subscription failed: {str(err) or type(err).__name__}"
                 raise PyBticinoException(err_msg) from err
 
     async def disconnect(self) -> None:
@@ -296,7 +292,6 @@ class WebsocketClient:
     async def _disconnect(self, *, stop_run_forever: bool) -> None:
         """Close the current connection, optionally stopping ``run_forever``."""
         if stop_run_forever:
-            self._run_forever_active = False
             self._run_forever_stop.set()
 
         async with self._connection_lock:
@@ -313,14 +308,7 @@ class WebsocketClient:
 
         if self._listener_task and not self._listener_task.done():
             self._listener_task.cancel()
-            try:
-                await self._listener_task
-            except asyncio.CancelledError:
-                _LOGGER.debug("Listener task successfully cancelled.")
-            except Exception:
-                _LOGGER.exception(
-                    "Error waiting for listener task cancellation",
-                )
+            await asyncio.wait({self._listener_task})  # raises only if this task is cancelled
         self._listener_task = None
 
         ws = self._websocket  # Keep a local reference
@@ -348,16 +336,19 @@ class WebsocketClient:
             reconnect_delay (int): The number of seconds to wait before attempting
                                    to reconnect after a disconnection. Defaults to 30.
 
+        Raises:
+            AuthError: If the cloud rejects the username and password. The loop
+                       ends then.
+
         """
-        if self._run_forever_active:
+        if not self._run_forever_stop.is_set():
             err_msg = "WebSocket client run_forever loop is already active."
             raise PyBticinoException(err_msg)
 
         _LOGGER.info("Starting WebSocket client run_forever loop...")
-        self._run_forever_active = True
-        self._run_forever_stop.clear()
+        stop = self._run_forever_stop = asyncio.Event()
 
-        while self._run_forever_active:
+        while not stop.is_set():
             listener_task_completed_cleanly = False
             try:
                 # Attempt to connect (includes subscription and starting listener)
@@ -378,12 +369,14 @@ class WebsocketClient:
 
             except asyncio.CancelledError:
                 _LOGGER.info("run_forever loop cancelled.")
-                if not self._run_forever_active:
+                if stop.is_set():
                     break
-                self._run_forever_active = False
-                self._run_forever_stop.set()
+                stop.set()
                 await self._disconnect(stop_run_forever=False)
                 raise
+            except AuthError:
+                stop.set()
+                raise  # The password is wrong: trying it again cannot help.
             except (PyBticinoException, websockets.exceptions.WebSocketException) as e:
                 # Specific connection/protocol errors during connect or listen
                 _LOGGER.warning(
@@ -401,7 +394,7 @@ class WebsocketClient:
             # --- Reconnection Logic ---
             # If the loop didn't break (due to cancellation) and we are still running,
             # attempt reconnect after delay.
-            if self._run_forever_active:
+            if not stop.is_set():
                 if listener_task_completed_cleanly:
                     _LOGGER.info("Listener finished cleanly, attempting reconnect.")
                 # else: Error occurred, already logged above.
@@ -415,7 +408,7 @@ class WebsocketClient:
                 )
                 try:
                     await asyncio.wait_for(
-                        self._run_forever_stop.wait(),
+                        stop.wait(),
                         timeout=reconnect_delay,
                     )
                 except TimeoutError:
@@ -424,12 +417,10 @@ class WebsocketClient:
                     _LOGGER.info(
                         "Reconnect delay interrupted by cancellation. Exiting loop.",
                     )
-                    self._run_forever_active = False
-                    self._run_forever_stop.set()
+                    stop.set()
                     await self._disconnect(stop_run_forever=False)
                     raise
             else:
                 _LOGGER.info("run_forever loop exiting because it was stopped.")
 
-        self._run_forever_active = False
         _LOGGER.info("WebSocket client run_forever loop finished.")

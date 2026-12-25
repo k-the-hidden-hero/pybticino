@@ -384,6 +384,7 @@ class SignalingClient:
             # one of the device's few peer slots until it is closed.
             if session_id:
                 late.tag_id = tag_id
+                late.opened = time.time()
                 self._add_session(session_id, late)
                 await self.send_terminate(session_id)
             return
@@ -476,12 +477,11 @@ class SignalingClient:
         for left in left_open:
             if time.time() - left["opened"] < LEFT_OPEN_MAX_AGE:
                 _LOGGER.info("Closing session %s, left open before", left["session_id"])
-                with suppress(PyBticinoException):  # The caller's own message will fail too.
-                    await self._send(
-                        _terminate_message(
-                            left["session_id"], left["tag_id"], left["device_id"], str(next(self._correlation_ids))
-                        )
-                    )
+                corr_id = str(next(self._correlation_ids))
+                try:
+                    await self._send(_terminate_message(left["session_id"], left["tag_id"], left["device_id"], corr_id))
+                except PyBticinoException:
+                    self._left_open.append(left)  # The next connection tries again.
         self._report_sessions()
 
     def _match_pending_answer(self, ack: dict[str, Any]) -> str | None:

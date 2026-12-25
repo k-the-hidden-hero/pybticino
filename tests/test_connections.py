@@ -813,6 +813,31 @@ async def test_connecting_again_closes_what_a_disconnect_left_open(cloud, start)
     assert start.stored == []
 
 
+async def test_a_session_that_could_not_be_closed_is_tried_again(cloud, start):
+    """The connection can go down in the middle of it."""
+    await (await start()).send_offer(BRIDGE, "sdp", "x")
+    with patch.object(SignalingClient, "_send", AsyncMock(side_effect=PyBticinoException("closed"))):
+        await start()
+    assert _ids(start.stored) == ["session-x"]
+    await start()
+    assert _ids(cloud.sent("terminate")) == ["session-x"]
+    assert start.stored == []
+
+
+async def test_a_live_view_nobody_waits_for_is_closed_later(cloud, start):
+    """The offer was given up, its ack came, and the terminate did not get out."""
+    client = await start()
+    cloud.reply = lambda m: None
+    offer = asyncio.create_task(client.send_offer(BRIDGE, "sdp", "x"))
+    await asyncio.sleep(0.05)
+    offer.cancel()
+    with patch.object(client, "_send", AsyncMock(side_effect=PyBticinoException("closed"))):
+        await cloud.send(**Cloud.accept(cloud.sent("offer")[0]))
+    cloud.reply = cloud.accept
+    await start()
+    assert _ids(cloud.sent("terminate")) == ["session-x"]
+
+
 async def test_the_reply_for_a_session_already_gone_is_no_warning(cloud, start, caplog):
     """It is what a terminate gets when the device was quicker."""
     await start()

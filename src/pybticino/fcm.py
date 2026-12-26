@@ -128,6 +128,7 @@ class FcmClient:
             gcm = registration["credentials"]["gcm"]
             self._device = (gcm["android_id"], gcm["security_token"])
         self._known_to_cloud = False
+        self._listening_since = 0.0
 
     async def run(self) -> None:
         """Receive pushes until cancelled, on one connection after the other.
@@ -186,6 +187,7 @@ class FcmClient:
                 abort_on_sequential_error_count=None, connection_retry_count=1, log_warn_limit=None
             ),
         )
+        self._listening_since = time.time()
         await connection.start()
         try:
             ended, _ = await asyncio.wait(connection.tasks, timeout=LOGIN_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
@@ -207,9 +209,15 @@ class FcmClient:
         push_type = data.get("push_type", "")
         if not push_type.endswith("-rtc"):
             return  # The push WebSocket brings it too.
-        age = time.time() - push.sent / 1000
+        sent = push.sent / 1000
+        age = time.time() - sent
         if age > MAX_PUSH_AGE:
-            _LOGGER.warning("Ignoring a call sent %d s ago. If they all are, the clock of this system is wrong", age)
+            if sent < self._listening_since:
+                _LOGGER.debug("Ignoring a call sent %d s ago, while this client was away", age)
+            else:
+                _LOGGER.warning(
+                    "Ignoring a call sent %d s ago. If they all are, the clock of this system is wrong", age
+                )
             return
         try:
             message = {"push_type": push_type, "extra_params": json.loads(data["extra_params"])}

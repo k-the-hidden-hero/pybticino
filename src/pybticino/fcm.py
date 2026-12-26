@@ -12,6 +12,7 @@ would not do: Google leaves the call out of the pushes it sends to one.
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 import json
 import logging
 import time
@@ -24,9 +25,10 @@ from firebase_messaging.proto.android_checkin_pb2 import DEVICE_ANDROID_OS
 from firebase_messaging.proto.checkin_pb2 import AndroidCheckinRequest, AndroidCheckinResponse
 from firebase_messaging.proto.mcs_pb2 import DataMessageStanza
 
+from ._log import without_link_keys
 from .account import AsyncAccount
 from .const import DEFAULT_APP_VERSION, DEFAULT_BUILD_NUMBER
-from .exceptions import AuthError, PyBticinoException
+from .exceptions import ApiError, AuthError, PyBticinoException
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,6 +46,7 @@ _FIREBASE = FcmRegisterConfig(
 RETRY_DELAY_MIN = 5
 RETRY_DELAY_MAX = 300
 STABLE_SECONDS = 120  # A connection that lasted this long was not a failed attempt.
+LOGIN_TIMEOUT = 30  # firebase-messaging notices a dead connection only after the login.
 
 # Google often refuses the first registrations of a device it has just met.
 REGISTER_ATTEMPTS = 5
@@ -118,6 +121,12 @@ class FcmClient:
         self._message_callback = message_callback
         self._registration = registration
         self._on_registered = on_registered
+        # What Google knows this phone by. Kept also while it refuses to register
+        # it: a new device at every attempt would be refused for being new.
+        self._device: tuple[str | None, str | None] = (None, None)
+        if registration:
+            gcm = registration["credentials"]["gcm"]
+            self._device = (gcm["android_id"], gcm["security_token"])
         self._known_to_cloud = False
 
     async def run(self) -> None:
@@ -146,9 +155,9 @@ class FcmClient:
     async def _register(self) -> None:
         """Make sure that Google and the cloud know this phone."""
         session = await self._account.auth_handler._get_session()
-        known = self._registration["credentials"]["gcm"] if self._registration else {}
-        android_id, security_token = await _check_in(session, known.get("android_id"), known.get("security_token"))
-        if self._registration is None or android_id != known["android_id"]:
+        self._device = android_id, security_token = await _check_in(session, *self._device)
+        if self._registration is None or android_id != self._registration["credentials"]["gcm"]["android_id"]:
+            replaced = self._registration
             self._registration = {
                 "fcm_token": await _request_token(session, android_id, security_token),
                 "credentials": {
@@ -158,6 +167,9 @@ class FcmClient:
             self._known_to_cloud = False
             if self._on_registered:
                 self._on_registered(self._registration)
+            if replaced:
+                with suppress(ApiError):  # Or it would stay on the account for good.
+                    await self._account.async_drop_push_context(replaced["fcm_token"])
         if not self._known_to_cloud:
             await self._account.async_add_push_context(self._registration["fcm_token"], self._device_name)
             self._known_to_cloud = True
@@ -176,7 +188,11 @@ class FcmClient:
         )
         await connection.start()
         try:
-            await asyncio.wait(connection.tasks, return_when=asyncio.FIRST_COMPLETED)
+            ended, _ = await asyncio.wait(connection.tasks, timeout=LOGIN_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+            if not ended:
+                if not connection.is_started():
+                    raise PyBticinoException("Google does not answer the login")
+                await asyncio.wait(connection.tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
             if connection.writer:
                 # Google does not answer a polite close: it would take 30 s.
@@ -193,11 +209,11 @@ class FcmClient:
             return  # The push WebSocket brings it too.
         age = time.time() - push.sent / 1000
         if age > MAX_PUSH_AGE:
-            _LOGGER.info("Ignoring a %s push sent %d s ago", push_type, age)
+            _LOGGER.warning("Ignoring a call sent %d s ago. If they all are, the clock of this system is wrong", age)
             return
         try:
             message = {"push_type": push_type, "extra_params": json.loads(data["extra_params"])}
-            _LOGGER.debug("Phone push received: %s", message)
+            _LOGGER.debug("Phone push received: %s", without_link_keys(message))
             await self._message_callback(message)
         except Exception:
             _LOGGER.exception("Error handling a phone push")

@@ -31,11 +31,15 @@ class Google:
         self.registered = []
         self.refused = 0  # times register3 says no first, as it does to a new device
         self.check_in_status = 200
+        self.silent = False
 
     async def connect(self, reader, writer):
         self.connections.append(writer)
         try:
             await reader.readexactly(2)  # version and tag of the login request
+            if self.silent:
+                await reader.read()
+                return
             writer.write(FcmPushClient._make_packet(LoginResponse(id="1"), True))
             await reader.read(1000)
             while ack := await reader.read(1000):
@@ -131,11 +135,11 @@ async def listen(http):
     await listen.auth.close_session()
 
 
-def _contexts(http):
+def _contexts(http, endpoint="addpushcontext"):
     return [
         call.kwargs["json"]
         for (_method, url), calls in http.requests.items()
-        if url.path == "/api/addpushcontext"
+        if url.path == f"/api/{endpoint}"
         for call in calls
     ]
 
@@ -167,13 +171,15 @@ async def test_a_restart_is_still_the_same_phone(google, http, listen):
     assert json.loads(_contexts(http)[0]["credentials"]) == {"device_token": "known-token"}
 
 
-async def test_a_phone_google_no_longer_knows_is_replaced(google, listen):
-    """Nothing would arrive on the old token."""
+async def test_a_phone_google_no_longer_knows_is_replaced(google, http, listen):
+    """Nothing would arrive on the old token, and it would stay on the account."""
     google.check_in_status = 401
     await listen(KNOWN)
     await google.push()
     assert len(listen.received) == 1
     assert [stored["fcm_token"] for stored in listen.stored] == ["new-token"]
+    (dropped,) = _contexts(http, "droppushcontext")
+    assert json.loads(dropped["credentials"]) == {"device_token": "known-token"}
 
 
 async def test_an_outage_at_google_does_not_replace_the_phone(google, listen, caplog):
@@ -204,6 +210,38 @@ async def test_a_connection_google_ends_is_replaced(end, google, http, listen, c
     assert len(listen.received) == 1
     assert len(_contexts(http)) == 1
     assert [r.message for r in caplog.records if r.levelname in ("WARNING", "ERROR")] == []
+
+
+async def test_a_login_without_an_answer_is_tried_again(google, listen, caplog):
+    """The connection is up and nothing comes back: no call would ever arrive on it."""
+    google.silent = True
+    with patch("pybticino.fcm.LOGIN_TIMEOUT", 0.05):
+        await listen(KNOWN)
+        google.silent = False
+        assert "does not answer" in caplog.text
+        await asyncio.sleep(0.4)
+        await google.push()
+    assert len(listen.received) == 1
+
+
+async def test_a_phone_google_refuses_stays_the_same_one(google, listen):
+    """Google refuses the devices it has just met: a new one each time would never get in."""
+    google.refused = 6
+    await listen()
+    assert google.checked_in == [0, 9]
+    assert [stored["credentials"]["gcm"]["android_id"] for stored in listen.stored] == ["9"]
+    await google.push()
+    assert len(listen.received) == 1
+
+
+async def test_the_log_names_neither_the_phone_nor_the_photos(google, listen, caplog):
+    """People paste it into public issues."""
+    caplog.set_level("DEBUG", "pybticino")
+    await listen(KNOWN)
+    await google.push(extra_params={**OFFER, "snapshot_url": "https://example.com/visitor.jpg?key=secret"})
+    assert len(listen.received) == 1
+    assert "known-token" not in caplog.text
+    assert "key=secret" not in caplog.text
 
 
 async def test_a_connection_that_worked_is_replaced_at_once(google, listen):

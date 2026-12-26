@@ -168,7 +168,7 @@ class AsyncAccount:
             {k: ("<redacted>" if k.lower() == "authorization" else v) for k, v in headers.items()},
         )
         LOG.debug("Params: %s", params)
-        LOG.debug("JSON Data: %s", json_data)
+        LOG.debug("JSON Data: %s", {k: "<redacted>" if k == "credentials" else v for k, v in (json_data or {}).items()})
 
         try:
             async with session.post(

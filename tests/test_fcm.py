@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 import time
 from unittest.mock import AsyncMock, patch
@@ -261,6 +262,17 @@ async def test_only_calls_that_still_ring_are_delivered(google, listen):
     assert listen.received == []
     await google.push(age=20)
     assert len(listen.received) == 1
+
+
+async def test_only_a_wrong_clock_is_worth_a_warning(google, listen, caplog):
+    """A restart brings the calls missed meanwhile, and nothing is wrong with those."""
+    await listen(KNOWN)
+    await google.push(age=3600)
+    assert "Ignoring a call" not in "".join(r.message for r in caplog.records if r.levelno >= logging.WARNING)
+    with patch("pybticino.fcm.MAX_PUSH_AGE", -1):  # As if this system were ahead of Google
+        await google.push()
+    assert "the clock of this system is wrong" in caplog.text
+    assert listen.received == []
 
 
 async def test_a_push_that_fails_does_not_stop_the_next(google, listen):

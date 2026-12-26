@@ -990,3 +990,76 @@ class TestResubscribeAck:
         await signaling_client._handle_message({"type": "ack", "status": "ok", "correlation_id": 0})
         await task
         assert "live-view" in signaling_client._sessions
+
+
+class TestRefuseCall:
+    """Refusing is taking the call and hanging up: a device ignores a terminate alone."""
+
+    @pytest.fixture
+    def ringing(self, signaling_client, monkeypatch):
+        """A client that knows a call, and writes down what it does about it."""
+        monkeypatch.setattr("pybticino.signaling.REFUSAL_UNMUTE_DELAY", 0)
+        monkeypatch.setattr("pybticino.signaling.REFUSAL_HOLD", 0)
+        signaling_client.set_session_from_push("ring", "tag", "77", MOCK_BRIDGE_ID)
+        signaling_client.sent = []
+
+        async def send(message):
+            signaling_client.sent.append(message["data"].get("value") or message["data"]["type"])
+            error = signaling_client.errors.get(signaling_client.sent[-1])
+            ack = {"type": "ack", "status": "error" if error else "ok", "correlation_id": message["correlation_id"]}
+            if signaling_client.sent[-1] != "terminate":
+                await signaling_client._handle_ack(ack | ({"error": error} if error else {}))
+
+        signaling_client.errors = {}
+        signaling_client._send = send
+        signaling_client._is_connected = True
+        signaling_client._websocket = MagicMock()
+        return signaling_client
+
+    async def test_takes_the_call_and_hangs_up(self, ringing):
+        await ringing.refuse_call("ring", "v=0\r\n")
+        assert ringing.sent == ["answer", "unmute", "terminate"]
+
+    async def test_leaves_a_call_that_somebody_else_took(self, ringing):
+        ringing.errors = {"answer": {"code": 9, "message": "taken"}}
+        with pytest.raises(PyBticinoException, match="Answer refused"):
+            await ringing.refuse_call("ring", "v=0\r\n")
+        assert ringing.sent == ["answer"]
+        assert ringing._sessions["ring"].ended
+
+    async def test_says_when_the_device_goes_on_ringing_and_hangs_up(self, ringing):
+        ringing.errors = {"unmute": {"code": 9, "message": "no"}}
+        with pytest.raises(PyBticinoException, match="Unmute refused"):
+            await ringing.refuse_call("ring", "v=0\r\n")
+        assert ringing.sent == ["answer", "unmute", "terminate"]
+
+    async def test_a_connection_that_drops_leaves_no_session_open(self, ringing):
+        send = ringing._send
+
+        async def drop_at_the_unmute(message):
+            if message["data"].get("value") == "unmute":
+                ringing._is_connected = False
+                raise PyBticinoException("not connected")
+            await send(message)
+
+        async def connect():
+            ringing._is_connected = True
+
+        ringing._send, ringing.connect = drop_at_the_unmute, connect
+        with pytest.raises(PyBticinoException, match="not connected"):
+            await ringing.refuse_call("ring", "v=0\r\n")
+        assert ringing.sent == ["answer", "terminate"]
+
+    async def test_a_call_already_counted_as_over_survives_the_next_ring(self, ringing):
+        """The caller stops its own bell first, and another entrance can ring meanwhile."""
+        ringing.mark_session_ended("ring")
+        send = ringing._send
+
+        async def send_while_another_rings(message):
+            ringing.set_session_from_push("other", "tag2", "78", MOCK_BRIDGE_ID)
+            await send(message)
+
+        ringing._send = send_while_another_rings
+        await ringing.refuse_call("ring", "v=0\r\n")
+        assert ringing.sent == ["answer", "unmute", "terminate"]
+        assert list(ringing._sessions) == ["other"]

@@ -33,6 +33,7 @@ from ._connection import close_websocket, open_websocket, refusal, subscribe
 from .auth import AuthHandler
 from .const import RTC_WS_URL
 from .exceptions import ApiError, AuthError, PyBticinoException
+from .sdp import answer_without_media
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +46,11 @@ OFFER_ACK_TIMEOUT = 30
 # still close it. The official app gives it 30 s, but Home Assistant alone takes
 # longer than that to restart, and closing a session that is gone does no harm.
 LEFT_OPEN_MAX_AGE = 300
+
+# The pace of a refusal, in seconds. The device drops an unmute that reaches it
+# too early, and it was seen to stop ringing with a terminate 2 s after one.
+REFUSAL_UNMUTE_DELAY = 1
+REFUSAL_HOLD = 2
 
 NIL_SESSION = 21  # The error for a message about a session that is gone.
 
@@ -938,6 +944,44 @@ class SignalingClient:
                 self._unmuted_sessions.discard(sid)
             _LOGGER.warning("Player %r on session %s refused: %s", value, sid, ack["error"])
         return ack
+
+    async def refuse_call(self, session_id: str, offer_sdp: str) -> None:
+        """Make a device that rings stop: take the call, and hang up.
+
+        A BNC1 (2.03.11) acks a ``terminate`` for a call nobody has taken, and
+        rings on for its 25 seconds. The same goes for an answer followed by a
+        ``terminate``. It stops once an ``unmute`` has taken the call.
+
+        Every other client stops ringing with the answer. As with `send_player`,
+        call this after the device's ``incoming_call`` push.
+
+        Args:
+            session_id: The call to refuse.
+            offer_sdp: The offer the device rings with.
+
+        Raises:
+            PyBticinoException: If a message cannot be sent, gets no ack, or is
+                refused. A call that may have been taken is hung up all the same.
+
+        """
+        if session := self._sessions.get(session_id):
+            session.ended = False  # Whoever refuses it may count it as over already.
+        taken = True  # Also when no ack comes: the device may have the answer.
+        try:
+            ack = await self.send_answer(answer_without_media(offer_sdp), session_id=session_id)
+            if ack and ack.get("error"):
+                taken = False  # Somebody else may be talking on it.
+                self.mark_session_ended(session_id)
+                raise refusal(ack, "Answer")
+            await asyncio.sleep(REFUSAL_UNMUTE_DELAY)
+            ack = await self.send_player("unmute", session_id=session_id)
+            if ack and ack.get("error"):
+                raise refusal(ack, "Unmute")
+            await asyncio.sleep(REFUSAL_HOLD)
+        finally:
+            if taken:
+                await self.ensure_connected()  # It may have dropped meanwhile.
+                await self.send_terminate(session_id)
 
     async def send_candidate(self, candidate: str, sdp_m_line_index: int, session_id: str | None = None) -> None:
         """Send an ICE candidate.

@@ -48,6 +48,7 @@ nav:
     - AsyncAccount: api/account.md
     - WebsocketClient: api/websocket.md
     - SignalingClient: api/signaling.md
+    - Session descriptions: api/sdp.md
     - Models: api/models.md
     - Exceptions: api/exceptions.md
   - WebSocket Events: websocket-events.md

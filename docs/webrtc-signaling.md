@@ -235,6 +235,14 @@ Received from the device (offer mode) or sent by the client (answer mode).
 }
 ```
 
+!!! important "Answer with what the device offered, and nothing else"
+    A browser's own offer lists every format it knows. Sent as the answer to a
+    ring, it made a BNC1 (firmware 2.03.11) send video that Chrome counted and
+    could not use, with the sound working. `pybticino.sdp.answer_with_offered`
+    leaves the formats and extensions of the device's offer (H264 as 96 and Opus
+    as 111), and the same ring was seen. That offer names no H264
+    `profile-level-id`, unlike the answer to a live view: it stands for `42e01f`.
+
 !!! important "Wait for the answer's ack before trickling candidates"
     The device refuses a candidate that arrives before it has accepted the
     answer, with `code 13, Received ICE candidate before answer`.
@@ -344,6 +352,8 @@ Ends the session. Can be sent by either side.
 }
 ```
 
+A `terminate` ends only a call that somebody has taken. A BNC1 (firmware 2.03.11) acks one for a call that is still ringing, and rings on until its 25 seconds are over. It does the same when an answer comes right before the `terminate`. After answer, `unmute` and `accepted_call`, a `terminate` stops it at once. `refuse_call()` sends that sequence; the refusals measured so far had a browser's media behind the answer, which `refuse_call()` has not.
+
 **Receive terminate (normal):**
 
 ```json
@@ -429,7 +439,7 @@ Received when the call is answered by another device (e.g., the physical handset
 2. connect() → signaling WS (if not already connected)
    └─ subscribe (app_security)
 3. set_session_from_push(session_id, tag_id, correlation_id, device_id)
-4. send_answer(sdp) → returns the answer's own ack
+4. send_answer(answer_with_offered(sdp, offer)) → returns the answer's own ack
    ├─ exchange ICE candidates (only after that ack; see Answer)
    └─ WebRTC media flowing
 5. CONNECTED (media)
@@ -525,6 +535,7 @@ One client carries every session of the account. To keep them apart, give each o
 | `disconnect()` | Disconnect and clean up session state |
 | `send_offer(device_id, sdp, module_id=None, handler=None)` | Send an SDP offer (offer mode). Returns `session_id`, raises when the cloud refuses the offer |
 | `send_answer(sdp, session_id=None, wait_for_ack=True, timeout=10, handler=None)` | Send an SDP answer (answer mode) and return its ack. Requires prior `set_session_from_push()` |
+| `refuse_call(session_id, offer_sdp)` | Make a device that rings stop: answer, `unmute`, `terminate` |
 | `send_player(value, session_id=None)` | Send a `player` command, e.g. `unmute` to take an answered call off hold |
 | `send_candidate(candidate, sdp_m_line_index, session_id=None)` | Send an ICE candidate |
 | `send_terminate(session_id=None)` | Terminate a session; the others stay open |

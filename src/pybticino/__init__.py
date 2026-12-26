@@ -5,6 +5,7 @@ from importlib.metadata import PackageNotFoundError, version
 from .account import AsyncAccount
 from .auth import AuthHandler
 from .exceptions import ApiError, AuthError, PyBticinoException
+from .fcm import FcmClient
 from .models import Event, Home, Module
 from .signaling import SessionHandler, SignalingClient
 from .websocket import WebsocketClient
@@ -20,6 +21,7 @@ __all__ = [
     "AuthError",
     "AuthHandler",
     "Event",
+    "FcmClient",
     "Home",
     "Module",
     "PyBticinoException",

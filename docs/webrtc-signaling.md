@@ -361,7 +361,7 @@ Ends the session. Can be sent by either side.
 }
 ```
 
-A `terminate` ends only a call that somebody has taken. A BNC1 (firmware 2.03.11) acks one for a call that is still ringing, and rings on until its 25 seconds are over. It does the same when an answer comes right before the `terminate`. After answer, `unmute` and `accepted_call`, a `terminate` stops it at once. `refuse_call()` sends that sequence; the refusals measured so far had a browser's media behind the answer, which `refuse_call()` has not.
+A `terminate` ends only a call that somebody has taken. A BNC1 (firmware 2.03.11) acks one for a call that is still ringing, and rings on until its 25 seconds are over. It does the same when an answer comes right before the `terminate`. After answer, `unmute` and `accepted_call`, a `terminate` stops it at once. `refuse_call()` sends that sequence with no media behind the answer, and the same BNC1 stops ringing. A BNC1 hw 200 has ignored an `unmute` sent before the media (k-the-hidden-hero/bticino_intercom#147), so it may ring on.
 
 **Receive terminate (normal):**
 

@@ -54,6 +54,10 @@ REGISTER_RETRY_DELAY = 2
 
 # Google keeps the pushes while the client is away. A call rings for 30 s.
 MAX_PUSH_AGE = 30
+# Pushes queued while away arrive together right after login (82 ms measured
+# between offer and rescind). Hold a queued offer briefly so a rescind or
+# terminate right behind it cancels it before a finished ring is announced.
+QUEUED_OFFER_DELAY = 1
 
 HTTP_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
@@ -129,6 +133,7 @@ class FcmClient:
             self._device = (gcm["android_id"], gcm["security_token"])
         self._known_to_cloud = False
         self._listening_since = 0.0
+        self._pending_offers: dict[str, asyncio.Task[None]] = {}
 
     async def run(self) -> None:
         """Receive pushes until cancelled, on one connection after the other.
@@ -202,6 +207,10 @@ class FcmClient:
             for task in connection.tasks:
                 task.cancel()
             await asyncio.gather(*connection.tasks, return_exceptions=True)
+            for pending in self._pending_offers.values():
+                pending.cancel()
+            await asyncio.gather(*self._pending_offers.values(), return_exceptions=True)
+            self._pending_offers.clear()
 
     async def _on_push(self, push: DataMessageStanza) -> None:
         """Hand a push to the caller, if it is about a call that can still ring."""
@@ -220,8 +229,39 @@ class FcmClient:
                 )
             return
         try:
-            message = {"push_type": push_type, "extra_params": json.loads(data["extra_params"])}
-            _LOGGER.debug("Phone push received: %s", without_link_keys(message))
+            extra_params = json.loads(data["extra_params"])
+            message = {"push_type": push_type, "extra_params": extra_params}
+            action = (extra_params.get("data") or {}).get("type")
+            session_id = extra_params.get("session_id")
+        except Exception:
+            _LOGGER.exception("Error handling a phone push")
+            return
+
+        _LOGGER.debug("Phone push received: %s", without_link_keys(message))
+        if sent < self._listening_since and action == "offer" and session_id:
+            if session_id not in self._pending_offers:
+                self._pending_offers[session_id] = asyncio.create_task(self._deliver_after_delay(session_id, message))
+            return
+        if (
+            action in ("rescind", "terminate")
+            and session_id
+            and (pending := self._pending_offers.pop(session_id, None))
+        ):
+            pending.cancel()
+            _LOGGER.debug("Dropping queued offer for session %s (%s arrived)", session_id, action)
+        await self._deliver(message)
+
+    async def _deliver_after_delay(self, session_id: str, message: dict[str, Any]) -> None:
+        """Deliver a queued offer once a rescind right behind it has had time to arrive."""
+        try:
+            await asyncio.sleep(QUEUED_OFFER_DELAY)
+        finally:
+            self._pending_offers.pop(session_id, None)
+        await self._deliver(message)
+
+    async def _deliver(self, message: dict[str, Any]) -> None:
+        """Hand one parsed push to the caller."""
+        try:
             await self._message_callback(message)
         except Exception:
             _LOGGER.exception("Error handling a phone push")

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 from firebase_messaging import FcmPushClient
 from firebase_messaging.const import GCM_CHECKIN_URL, GCM_REGISTER_URL
 from firebase_messaging.proto.checkin_pb2 import AndroidCheckinRequest, AndroidCheckinResponse
-from firebase_messaging.proto.mcs_pb2 import Close, DataMessageStanza, LoginResponse
+from firebase_messaging.proto.mcs_pb2 import Close, DataMessageStanza, HeartbeatPing, LoginResponse
 import pytest
 
 from pybticino import AsyncAccount, AuthError, AuthHandler, FcmClient
@@ -90,6 +90,7 @@ async def google():
         patch.object(FcmPushClient, "_connect", connect),
         patch("pybticino.fcm.RETRY_DELAY_MIN", 0.01),
         patch("pybticino.fcm.REGISTER_RETRY_DELAY", 0),
+        patch("pybticino.fcm.QUEUED_OFFER_DELAY", 0.02),
     ):
         yield google
     server.close()
@@ -264,6 +265,52 @@ async def test_only_calls_that_still_ring_are_delivered(google, listen):
     assert len(listen.received) == 1
 
 
+@pytest.mark.parametrize("end", ["rescind", "terminate"])
+async def test_a_queued_ring_that_already_ended_is_not_announced(end, google, listen):
+    """Google delivers the queued offer and its rescind together right after a restart."""
+    end_push = {"session_id": "ring", "data": {"type": end}}
+    await listen(KNOWN)
+    with patch("pybticino.fcm.QUEUED_OFFER_DELAY", 0.2):
+        await google.push("BNCX-rtc", OFFER, age=10)
+        await google.push("BNCX-rtc", end_push, age=5)
+        await asyncio.sleep(0.25)
+    assert listen.received == [{"push_type": "BNCX-rtc", "extra_params": end_push}]
+
+
+async def test_a_queued_ring_still_going_on_is_announced_without_blocking_heartbeats(google, listen):
+    """Waiting for a queued rescind must not hold back heartbeats or other pushes."""
+    await listen(KNOWN)
+    with patch("pybticino.fcm.QUEUED_OFFER_DELAY", 0.25):
+        await google.push("BNCX-rtc", OFFER, age=10)
+        assert listen.received == []
+        acks_before = len(google.acks)
+        await google.send(HeartbeatPing())
+        assert len(google.acks) > acks_before
+        await asyncio.sleep(0.3)
+    assert listen.received == [{"push_type": "BNCX-rtc", "extra_params": OFFER}]
+
+
+async def test_a_live_offer_is_not_delayed(google, listen):
+    """Pushes sent while the client is already listening go straight through."""
+    await listen(KNOWN)
+    with patch("pybticino.fcm.QUEUED_OFFER_DELAY", 10):
+        await google.push("BNCX-rtc", OFFER, age=0)
+        assert listen.received == [{"push_type": "BNCX-rtc", "extra_params": OFFER}]
+
+
+async def test_a_queued_rescind_for_an_earlier_offer_is_still_delivered(google, listen):
+    """If the connection dropped mid-ring, the rescind arriving after reconnect must still close it."""
+    await listen(KNOWN)
+    await google.push("BNCX-rtc", OFFER, age=0)
+    assert len(listen.received) == 1
+    await google.send(Close())
+    await asyncio.sleep(0.15)
+    assert len(google.connections) == 2
+    rescind = {"session_id": "ring", "data": {"type": "rescind"}}
+    await google.push("BNCX-rtc", rescind, age=2)
+    assert listen.received[-1] == {"push_type": "BNCX-rtc", "extra_params": rescind}
+
+
 async def test_only_a_wrong_clock_is_worth_a_warning(google, listen, caplog):
     """A restart brings the calls missed meanwhile, and nothing is wrong with those."""
     await listen(KNOWN)
@@ -304,6 +351,20 @@ async def test_a_cancelled_client_leaves_nothing_running(google, listen):
     await asyncio.sleep(0.05)
     assert {t for t in asyncio.all_tasks() - before if "connect" not in repr(t.get_coro())} == set()
     assert google.connections[0].is_closing()
+
+
+async def test_a_cancelled_client_cancels_pending_queued_offers(google, listen):
+    """Unloading while a queued offer is waiting leaves no delayed task behind."""
+    before = asyncio.all_tasks()
+    task = await listen(KNOWN)
+    with patch("pybticino.fcm.QUEUED_OFFER_DELAY", 10):
+        await google.push("BNCX-rtc", OFFER, age=10)
+        task.cancel()
+        await asyncio.wait({task}, timeout=1)
+    assert task.done()
+    await asyncio.sleep(0.05)
+    assert listen.received == []
+    assert {t for t in asyncio.all_tasks() - before if "connect" not in repr(t.get_coro())} == set()
 
 
 async def test_a_phone_can_be_taken_off_the_account(http, listen):
